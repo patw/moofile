@@ -2398,6 +2398,57 @@ mod tests {
         db.close().unwrap();
     }
 
+    /// A cached open must answer exactly what a replayed open answers.
+    ///
+    /// The `.cache` is a shortcut, never a source of truth — so any state the
+    /// index carries has to be rebuilt from it, not just the postings. The
+    /// per-field type-rank ceiling is that kind of state: it decides whether a
+    /// lower-bounded range is `Exact` or has to be re-checked, so failing to
+    /// rebuild it makes a cached open return rows a replayed open excludes.
+    /// Measured before the rebuild was added: an indexed
+    /// `{"a": {"$gte": 1}}` on a field holding `99` and `"5"` returned both rows
+    /// from the cache and only `99` from a replay.
+    #[test]
+    fn cached_and_replayed_opens_agree_on_type_ranks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.bson");
+
+        let ids = |db: &Collection| -> Vec<String> {
+            db.find(doc! { "a": { "$gte": 1 } })
+                .unwrap()
+                .to_list()
+                .unwrap()
+                .into_iter()
+                .filter_map(|d| d.get_str("_id").ok().map(String::from))
+                .collect()
+        };
+
+        // Build the collection, then write the cache from it.
+        {
+            let db = Collection::builder(&path).indexes(&["a"]).open().unwrap();
+            db.insert(doc! { "_id": "num", "a": 99 }).unwrap();
+            db.insert(doc! { "_id": "str", "a": "5" }).unwrap();
+            db.save_cache().unwrap();
+            db.close().unwrap();
+        }
+
+        // From the cache.
+        let from_cache = Collection::builder(&path).indexes(&["a"]).open().unwrap();
+        assert!(from_cache.loaded_from_cache(), "the cache should have been used");
+        let cached = ids(&from_cache);
+        from_cache.close().unwrap();
+
+        // From a replay, cache deleted.
+        let _ = std::fs::remove_file(format!("{}.cache", path.display()));
+        let from_replay = Collection::builder(&path).indexes(&["a"]).open().unwrap();
+        assert!(!from_replay.loaded_from_cache(), "the cache should be gone");
+        let replayed = ids(&from_replay);
+        from_replay.close().unwrap();
+
+        assert_eq!(cached, replayed, "cached and replayed opens disagree");
+        assert_eq!(replayed, vec!["num".to_string()], "the string row leaked");
+    }
+
     /// The public escape hatch for an application that frees memory by some
     /// other route: safe at any time, any number of times, any collection
     /// state, and it must not disturb the file.

@@ -67,6 +67,14 @@ pub(crate) fn is_numeric_value(v: &Value) -> bool {
     matches!(v, Value::I32(_) | Value::I64(_) | Value::Double(_))
 }
 
+/// Is this `Value` at the highest type rank, i.e. is there nothing above it?
+///
+/// `ObjectId` is the top of the indexable set: `bson_to_value` has no variant
+/// above it, so a range starting at one cannot walk into a higher type.
+fn is_top_rank_value(v: &Value) -> bool {
+    matches!(v, Value::ObjectId(_))
+}
+
 /// A numeric [`Value`] taken apart so that nothing is rounded.
 ///
 /// An integer becomes `±integer × 2^0`. A `Double` becomes its exact value
@@ -626,6 +634,20 @@ pub(crate) struct IndexManager {
     free: Vec<Row>,
     pub(crate) regular: BTreeMap<String, BTreeMap<Value, Postings>>,
     pub(crate) regular_fields: Vec<String>,
+    /// Highest type rank ever seen in each regular index, as a high-water mark.
+    ///
+    /// A range with a lower bound cannot be reported `Exact` if the index also
+    /// holds values of a HIGHER rank: `Value`'s order walks past the bound's rank
+    /// into those, and they are not matches. Knowing the ceiling per field is
+    /// what keeps that check off the hot path — a field that has only ever held
+    /// numbers can never over-include, so its ranges stay `Exact` and are not
+    /// re-verified row by row.
+    ///
+    /// Deliberately monotonic: a removal does not lower it, because lowering it
+    /// would mean rescanning the field to find the new maximum, and being wrong
+    /// in this direction is a missed optimisation, never a wrong answer. A field
+    /// that once held a string stays verified against until `reindex`.
+    max_rank: BTreeMap<String, u8>,
     pub(crate) vector_fields: Vec<(String, usize)>,
     pub(crate) vector_data: BTreeMap<String, VectorMatrix>,
     pub(crate) text_indexes: BTreeMap<String, TextIndex>,
@@ -645,11 +667,12 @@ impl IndexManager {
     pub fn new(regular_fields: &[String], vector_fields: &[(String, usize)], text_fields: &[String]) -> Self {
         let mut regular = BTreeMap::new();
         for f in regular_fields { regular.insert(f.clone(), BTreeMap::new()); }
+        let max_rank = BTreeMap::new();
         let mut text_indexes = BTreeMap::new();
         for f in text_fields { text_indexes.insert(f.clone(), TextIndex::new()); }
         Self {
             by_id: BTreeMap::new(), docs: Vec::new(), free: Vec::new(),
-            regular, regular_fields: regular_fields.to_vec(),
+            regular, regular_fields: regular_fields.to_vec(), max_rank,
             vector_fields: vector_fields.to_vec(), vector_data: BTreeMap::new(),
             text_indexes, text_fields: text_fields.to_vec(),
             vectors_stale: true,
@@ -690,6 +713,15 @@ impl IndexManager {
         free.reverse();
         Some(Self {
             by_id, docs, free,
+            max_rank: {
+                let mut m = BTreeMap::new();
+                for (field, map) in &regular {
+                    if let Some(top) = map.keys().map(value_rank).max() {
+                        m.insert(field.clone(), top);
+                    }
+                }
+                m
+            },
             regular, regular_fields,
             vector_fields, vector_data,
             text_indexes, text_fields,
@@ -769,6 +801,11 @@ impl IndexManager {
         for field in &self.regular_fields {
             if let Ok(Some(val)) = raw.get(field) {
                 if let Some(key) = raw_bson_to_value(val) {
+                    let rank = value_rank(&key);
+                    let seen = self.max_rank.entry(field.clone()).or_insert(rank);
+                    if rank > *seen {
+                        *seen = rank;
+                    }
                     let map = self.regular.entry(field.clone()).or_default();
                     match map.get_mut(&key) {
                         Some(p) => p.insert(row),
@@ -926,6 +963,7 @@ impl IndexManager {
 
     pub fn clear(&mut self) {
         for map in self.regular.values_mut() { map.clear(); }
+        self.max_rank.clear();
         for ti in self.text_indexes.values_mut() { ti.clear(); }
         self.vector_data.clear();
         self.by_id.clear();
@@ -985,15 +1023,28 @@ impl IndexManager {
                 }
                 let is_pure_range = ops.keys().all(|k| matches!(k.as_str(), "$gt"|"$gte"|"$lt"|"$lte"));
                 if is_pure_range {
+                    let lower = ops.get("$gt").or(ops.get("$gte"));
                     let rows = self.lookup_range_rows(field,
-                        ops.get("$gt").or(ops.get("$gte")), ops.contains_key("$gte"),
+                        lower, ops.contains_key("$gte"),
                         ops.get("$lt").or(ops.get("$lte")), ops.contains_key("$lte"))?;
                     // With both `$gt` and `$gte` (or `$lt` and `$lte`) the
                     // lookup takes one value with the other's inclusivity — a
                     // superset, so it is only safe as candidates.
                     let doubled = (ops.contains_key("$gt") && ops.contains_key("$gte"))
                         || (ops.contains_key("$lt") && ops.contains_key("$lte"));
-                    return Some(if doubled { IndexResult::Candidates(rows) } else { IndexResult::Exact(rows) });
+                    // A lower bound below the top type rank also cannot be Exact:
+                    // the BTreeMap range walks past its own rank into the types
+                    // above it, and those rows are not matches (see
+                    // `range_may_over_include`). Reporting it as Exact let an
+                    // indexed `{"a": {"$gte": 1}}` return a string-valued row
+                    // that a scan correctly excluded — adding an index changed
+                    // the answer.
+                    let over_includes = self.range_may_over_include(field, lower);
+                    return Some(if doubled || over_includes {
+                        IndexResult::Candidates(rows)
+                    } else {
+                        IndexResult::Exact(rows)
+                    });
                 }
                 if let Some(eq_val) = ops.get("$eq") {
                     return Some(IndexResult::Candidates(self.lookup_exact_rows(field, eq_val)?));
@@ -1054,6 +1105,28 @@ impl IndexManager {
         if range_is_empty(&min, &max) { return Some(rows); }
         for (_, p) in idx.range((min, max)) { p.extend_into(&mut rows); }
         Some(rows)
+    }
+
+    /// Can a range with this lower bound walk past its own type rank?
+    ///
+    /// `Value`'s order is a total order over type ranks — numbers < strings <
+    /// documents < … — so the BTreeMap range `[I32(1), ∞)` does not stop at the
+    /// numbers: it keeps going into the strings. Those rows are NOT matches, so
+    /// a range like that cannot be reported as `IndexResult::Exact` (which the
+    /// caller trusts without re-checking) and has to be candidates.
+    ///
+    /// Upper bounds are unaffected — `(-∞, x]` cannot walk into higher ranks —
+    /// and a bound at the top rank has nothing above it to walk into.
+    pub(crate) fn range_may_over_include(&self, field: &str, min_val: Option<&bson::Bson>) -> bool {
+        let Some(v) = min_val.and_then(bson_to_value) else { return false };
+        let bound_rank = value_rank(&v);
+        if is_top_rank_value(&v) {
+            return false;
+        }
+        // Only when the field has actually held something above the bound. A
+        // uniformly-numeric field — the common case, and the shape a time-range
+        // query hits — can never over-include, so its range stays Exact.
+        self.max_rank.get(field).is_some_and(|&ceiling| ceiling > bound_rank)
     }
 
     /// Plan an `_id` condition against `by_id` directly.  Returns the
@@ -1315,6 +1388,59 @@ mod tests {
     #[test] fn range_lookup() {
         let mut im = m(); im.add(doc!{"_id":"a","age":20}); im.add(doc!{"_id":"b","age":30}); im.add(doc!{"_id":"c","age":40});
         assert_eq!(names(&im, &im.lookup_range_rows("age",Some(&bson::Bson::Int32(25)),true,Some(&bson::Bson::Int32(35)),true).unwrap()), ["b"]);
+    }
+
+    /// A range must not reach into type ranks above its own bound.
+    ///
+    /// `Value`'s order is total over type ranks, so the BTreeMap range
+    /// `[I32(1), ∞)` walks past the numbers into the strings. Those rows are not
+    /// matches — the filter's `comparable()` guard refuses to order a string
+    /// against a number — so the range must be reported as candidates and
+    /// re-checked, not as `Exact`. Measured through the Python binding before
+    /// the fix: an indexed `{"a": {"$gte": 1}}` returned the string row that a
+    /// full scan correctly excluded. Adding an index changed the answer.
+    #[test]
+    fn a_range_does_not_reach_into_higher_type_ranks() {
+        let mut im = m();
+        im.add(doc! { "_id": "num", "age": 99 });
+        im.add(doc! { "_id": "str", "age": "5" });
+
+        // The mixed field: the ceiling is above the bound, so candidates.
+        let r = im.try_index(&doc! { "age": { "$gte": 1 } }).unwrap();
+        assert!(
+            matches!(r, IndexResult::Candidates(_)),
+            "a lower-bounded range on a mixed-type field must be re-checked, got {r:?}"
+        );
+        // …and the re-check excludes the string.
+        let matched = im.get_matching(&doc! { "age": { "$gte": 1 } });
+        let kept: Vec<&str> = matched
+            .iter()
+            .filter_map(|d| d.get_str("_id").ok())
+            .collect();
+        assert_eq!(kept, ["num"], "the string row leaked through the index");
+
+        // An upper bound cannot walk anywhere, so it stays Exact even on a mixed
+        // field — (-inf, x] has no ranks above it to fall into.
+        let r = im.try_index(&doc! { "age": { "$lte": 1000 } }).unwrap();
+        assert!(matches!(r, IndexResult::Exact(_)), "got {r:?}");
+    }
+
+    /// A uniformly-typed field must keep its ranges `Exact`.
+    ///
+    /// This is the other half of the ceiling: without it, every time-range query
+    /// on a numeric field would be re-verified row by row, which is the cost the
+    /// index exists to avoid.
+    #[test]
+    fn a_homogeneous_field_keeps_its_ranges_exact() {
+        let mut im = m();
+        for i in 0..10 {
+            im.add(doc! { "_id": i.to_string(), "age": i * 10 });
+        }
+        let r = im.try_index(&doc! { "age": { "$gt": 25 } }).unwrap();
+        assert!(
+            matches!(r, IndexResult::Exact(_)),
+            "a numeric-only field must not lose the Exact path, got {r:?}"
+        );
     }
 
     /// The numeric group orders by value across widths, and exactly.
