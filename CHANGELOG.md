@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Memory: bulk frees hand their arenas back to the OS
+
+`trim_heap()` existed but was called from exactly one place — the end of `open()`. Every
+bulk-freeing entry point now calls it as well: `delete_many`, `update_many`, `compact`,
+`reindex` and `reembed`.
+
+glibc does not return freed arenas to the kernel on its own, and once a collection has
+been opened at size `free()` alone cannot reclaim them: its dynamic `M_MMAP_THRESHOLD`
+rises as large blocks are freed, so later allocations come from the main arena, and
+interleaved small frees leave no contiguous run at the top for `free()` to hand back. The
+process simply keeps its peak for the rest of its life. That is the shape that held
+TheWatcher's fleet at ~14.5 GB of RSS for ~80 MB of data.
+
+Measured on a 120,000-document collection with one indexed field, in
+`delete_many_hands_freed_arenas_back`: removing 119,000 documents took RSS from a
+210,856 kB peak to **16,096 kB — 92% reclaimed**. Mutation-check: with the call removed
+from `delete_many` the same delete reclaims 3% (204,424 kB of the 210,948 kB peak still
+resident) and the test fails.
+
+`Collection::trim()` is now public, for an application that frees memory by some other
+route — a loop of `delete_one`, or dropping a handle it is finished with. Measured cost
+4.3 ms on a 223 MB heap, where it returned 140 MB; the cost scales with the arena, so it
+is worth more the more there is to give back. It is advisory — the allocator may keep
+some of the memory — and on a non-glibc target it is a no-op, as `trim_heap` always was.
+
+No API change beyond the added `trim()`, no format change, no `CACHE_VERSION` bump.
+
 ## v1.3.0 (2026-10-19)
 
 Performance and correctness work from a benchmark sweep against SQLite used
