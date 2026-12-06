@@ -2027,6 +2027,7 @@ fn generate_id() -> String {
 mod tests {
     use super::*;
     use bson::doc;
+    use bson::Bson;
     use tempfile::TempDir;
 
     fn setup() -> (TempDir, std::path::PathBuf) {
@@ -2397,6 +2398,57 @@ mod tests {
         db.close().unwrap();
     }
 
+    /// A cached open must answer exactly what a replayed open answers.
+    ///
+    /// The `.cache` is a shortcut, never a source of truth — so any state the
+    /// index carries has to be rebuilt from it, not just the postings. The
+    /// per-field type-rank ceiling is that kind of state: it decides whether a
+    /// lower-bounded range is `Exact` or has to be re-checked, so failing to
+    /// rebuild it makes a cached open return rows a replayed open excludes.
+    /// Measured before the rebuild was added: an indexed
+    /// `{"a": {"$gte": 1}}` on a field holding `99` and `"5"` returned both rows
+    /// from the cache and only `99` from a replay.
+    #[test]
+    fn cached_and_replayed_opens_agree_on_type_ranks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.bson");
+
+        let ids = |db: &Collection| -> Vec<String> {
+            db.find(doc! { "a": { "$gte": 1 } })
+                .unwrap()
+                .to_list()
+                .unwrap()
+                .into_iter()
+                .filter_map(|d| d.get_str("_id").ok().map(String::from))
+                .collect()
+        };
+
+        // Build the collection, then write the cache from it.
+        {
+            let db = Collection::builder(&path).indexes(&["a"]).open().unwrap();
+            db.insert(doc! { "_id": "num", "a": 99 }).unwrap();
+            db.insert(doc! { "_id": "str", "a": "5" }).unwrap();
+            db.save_cache().unwrap();
+            db.close().unwrap();
+        }
+
+        // From the cache.
+        let from_cache = Collection::builder(&path).indexes(&["a"]).open().unwrap();
+        assert!(from_cache.loaded_from_cache(), "the cache should have been used");
+        let cached = ids(&from_cache);
+        from_cache.close().unwrap();
+
+        // From a replay, cache deleted.
+        let _ = std::fs::remove_file(format!("{}.cache", path.display()));
+        let from_replay = Collection::builder(&path).indexes(&["a"]).open().unwrap();
+        assert!(!from_replay.loaded_from_cache(), "the cache should be gone");
+        let replayed = ids(&from_replay);
+        from_replay.close().unwrap();
+
+        assert_eq!(cached, replayed, "cached and replayed opens disagree");
+        assert_eq!(replayed, vec!["num".to_string()], "the string row leaked");
+    }
+
     /// The public escape hatch for an application that frees memory by some
     /// other route: safe at any time, any number of times, any collection
     /// state, and it must not disturb the file.
@@ -2415,6 +2467,146 @@ mod tests {
         let db2 = Collection::builder(&path).open().unwrap();
         assert_eq!(db2.count(doc! {}).unwrap(), 0);
         db2.close().unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // Cross-type numeric comparison
+    //
+    // Numbers compare by value whatever their width. `$gt`/`$lt` always did;
+    // `$eq`/`$ne`/`$in`/`$nin` and the boundary of `$gte`/`$lte` compared BSON
+    // structurally instead, and the index keyed `Value` by enum variant, so the
+    // same query could return 19,999 rows from a scan and 0 from the index.
+    // ------------------------------------------------------------------
+
+    fn numeric_fixture(path: &std::path::Path) {
+        let db = Collection::builder(path).open().unwrap();
+        let docs: Vec<Document> = (0..200)
+            .map(|i| {
+                doc! {
+                    "_id": format!("{i:04}"),
+                    "i32": 100 + i,
+                    "i64": 100i64 + i as i64,
+                    "f64": 100.0 + i as f64,
+                }
+            })
+            .collect();
+        db.insert_many(docs).unwrap();
+        db.close().unwrap();
+    }
+
+    /// Every operand type against every stored type, every equality and range
+    /// operator: the indexed path and the scan must return the same count.
+    ///
+    /// This is the property that was broken. Agreement is the assertion rather
+    /// than a hand-computed count because the failure mode was the two paths
+    /// disagreeing, not either one being uniformly wrong.
+    #[test]
+    fn indexed_and_scanned_agree_across_numeric_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.bson");
+        numeric_fixture(&path);
+
+        let scan = Collection::builder(&path).open().unwrap();
+        let indexed = Collection::builder(&path)
+            .indexes(&["i32", "i64", "f64"])
+            .open()
+            .unwrap();
+
+        let operands: Vec<Bson> = vec![
+            Bson::Int32(150),
+            Bson::Int64(150),
+            Bson::Double(150.0),
+            Bson::Int32(100),
+            Bson::Int64(100),
+            Bson::Double(100.0),
+            Bson::Int32(99),
+            Bson::Double(99.0),
+            Bson::Int64(299),
+            Bson::Double(299.0),
+        ];
+
+        let mut checked = 0;
+        for field in ["i32", "i64", "f64"] {
+            for operand in &operands {
+                let arr = Bson::Array(vec![operand.clone(), Bson::Int32(-1)]);
+                let conditions = vec![
+                    None,
+                    Some(doc! { "$eq": operand.clone() }),
+                    Some(doc! { "$ne": operand.clone() }),
+                    Some(doc! { "$gte": operand.clone() }),
+                    Some(doc! { "$lte": operand.clone() }),
+                    Some(doc! { "$gt": operand.clone() }),
+                    Some(doc! { "$lt": operand.clone() }),
+                    Some(doc! { "$in": arr.clone() }),
+                    Some(doc! { "$nin": arr.clone() }),
+                ];
+                for cond in conditions {
+                    let cond = match cond {
+                        None => operand.clone(),
+                        Some(d) => Bson::Document(d),
+                    };
+                    let mut f = Document::new();
+                    f.insert(field, cond.clone());
+                    let s = scan.count(f.clone()).unwrap();
+                    let x = indexed.count(f).unwrap();
+                    assert_eq!(
+                        s, x,
+                        "scan and index disagree: {field} {cond:?} -> scan {s}, index {x}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 250, "only {checked} combinations checked");
+        scan.close().unwrap();
+        indexed.close().unwrap();
+    }
+
+    /// The counts the agreement test cannot check on its own — both paths
+    /// could be wrong together. 200 documents, values 100..299 in each of three
+    /// numeric types.
+    #[test]
+    fn cross_type_numeric_filters_return_the_right_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.bson");
+        numeric_fixture(&path);
+        let db = Collection::builder(&path).indexes(&["i32", "i64", "f64"]).open().unwrap();
+
+        let n = |f: Document| db.count(f).unwrap();
+
+        // Equality across widths: one document each.
+        assert_eq!(n(doc! { "i32": 150i32 }), 1);
+        assert_eq!(n(doc! { "i32": 150i64 }), 1, "$eq must compare numbers by value");
+        assert_eq!(n(doc! { "i32": 150.0f64 }), 1, "$eq must compare numbers by value");
+        assert_eq!(n(doc! { "f64": 150 }), 1);
+        assert_eq!(n(doc! { "f64": 150i64 }), 1);
+        assert_eq!(n(doc! { "i64": 150.0f64 }), 1);
+
+        // The range boundary is the document a time window is about.
+        assert_eq!(n(doc! { "i32": { "$gte": 150.0f64 } }), 150);
+        assert_eq!(n(doc! { "i32": { "$lte": 150.0f64 } }), 51);
+        assert_eq!(n(doc! { "i32": { "$gte": 150i64 } }), 150);
+        assert_eq!(n(doc! { "f64": { "$gte": 150i32 } }), 150);
+        assert_eq!(n(doc! { "f64": { "$lte": 299i64 } }), 200);
+
+        // $in / $nin mix widths.
+        let mixed = Bson::Array(vec![Bson::Int32(150), Bson::Double(151.0), Bson::Int64(152)]);
+        assert_eq!(n(doc! { "i32": { "$in": mixed.clone() } }), 3);
+        assert_eq!(n(doc! { "i32": { "$nin": mixed.clone() } }), 197);
+        let all = Bson::Array(vec![Bson::Double(100.0), Bson::Double(299.0)]);
+        assert_eq!(n(doc! { "i64": { "$in": all.clone() } }), 2, "$in must match across widths");
+
+        // Non-numeric types are untouched: structural equality still governs.
+        db.insert(doc! { "_id": "nulls", "i32": Bson::Null }).unwrap();
+        assert_eq!(n(doc! { "i32": Bson::Null }), 1, "null must still match null");
+        assert_eq!(n(doc! { "i32": { "$in": Bson::Array(vec![Bson::Null]) } }), 1);
+        let sub = doc! { "x": 1 };
+        db.insert(doc! { "_id": "docs", "i32": sub.clone() }).unwrap();
+        assert_eq!(n(doc! { "i32": sub.clone() }), 1, "an equal document must still match");
+        assert_eq!(n(doc! { "i32": "150" }), 0, "a string must not match a number");
+        assert_eq!(n(doc! { "i32": { "$gte": "150" } }), 0, "nor order against one");
+
+        db.close().unwrap();
     }
 }
 

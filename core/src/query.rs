@@ -94,28 +94,26 @@ fn eval_field_condition(field_val: Option<&Bson>, condition: &Bson) -> bool {
         }
     }
     match condition {
-        c if !is_operator_doc(c) => field_val == Some(c),
+        c if !is_operator_doc(c) => values_equal(field_val, c),
         Bson::Document(ops) => {
             for (op, op_val) in ops {
                 match op.as_str() {
-                    "$eq" => { if field_val != Some(op_val) { return false; } }
-                    "$ne" => { if field_val == Some(op_val) { return false; } }
+                    "$eq" => { if !values_equal(field_val, op_val) { return false; } }
+                    "$ne" => { if values_equal(field_val, op_val) { return false; } }
                     "$gt" => { if !cmp_op(field_val, op_val, std::cmp::Ordering::Greater) { return false; } }
                     "$gte" => {
-                        if !cmp_op(field_val, op_val, std::cmp::Ordering::Greater)
-                            && field_val != Some(op_val) { return false; }
+                        if !cmp_op_inclusive(field_val, op_val, std::cmp::Ordering::Greater) { return false; }
                     }
                     "$lt" => { if !cmp_op(field_val, op_val, std::cmp::Ordering::Less) { return false; } }
                     "$lte" => {
-                        if !cmp_op(field_val, op_val, std::cmp::Ordering::Less)
-                            && field_val != Some(op_val) { return false; }
+                        if !cmp_op_inclusive(field_val, op_val, std::cmp::Ordering::Less) { return false; }
                     }
                     "$in" => match op_val {
-                        Bson::Array(arr) => { if !arr.contains(&field_val.unwrap_or(&Bson::Null)) { return false; } }
+                        Bson::Array(arr) => { if !arr.iter().any(|o| values_equal(field_val, o)) { return false; } }
                         _ => return false,
                     },
                     "$nin" => match op_val {
-                        Bson::Array(arr) => { if arr.contains(&field_val.unwrap_or(&Bson::Null)) { return false; } }
+                        Bson::Array(arr) => { if arr.iter().any(|o| values_equal(field_val, o)) { return false; } }
                         _ => return false,
                     },
                     "$exists" => {
@@ -228,36 +226,71 @@ fn cmp_op(a: Option<&Bson>, b: &Bson, target: std::cmp::Ordering) -> bool {
         Some(v) => v,
         None => return false,
     };
-    match bson_cmp(a, b) {
-        Some(ord) => ord == target,
+    if !comparable(a, b) {
+        return false;
+    }
+    value_cmp(a, b) == target
+}
+
+/// `$gte`/`$lte`: the strict comparison **or** equality.
+///
+/// The equality half has to go through the same value comparison as `$eq`.
+/// Comparing structurally is what made `$gte: 1700000000.0` silently drop the
+/// one document stored as `Int32(1700000000)` — the boundary of a range query,
+/// which is the document a time window is most likely to be about.
+fn cmp_op_inclusive(a: Option<&Bson>, b: &Bson, strict: std::cmp::Ordering) -> bool {
+    cmp_op(a, b, strict) || values_equal(a, b)
+}
+
+
+/// Exact numeric comparison of two BSON values, or `None` when either is not a
+/// number.
+///
+/// This delegates to [`crate::index::Value`]'s ordering — the same total order
+/// the regular indexes are keyed by — so a filter and an index cannot drift
+/// apart again. They had: `$gt`/`$lt` went through `bson_cmp` and compared by
+/// value, while `$eq`/`$ne`/`$in` compared structurally, so on a field stored
+/// as `Int32` the query `{"ts": 1700000000.0}` matched nothing while
+/// `{"ts": {"$gt": 1699999999}}` matched every document.
+///
+/// Exactness matters: comparing an integer to a double by rounding the integer
+/// makes the relation non-transitive above 2^53, and the index keys are a
+/// `BTreeMap`, which a non-transitive order silently corrupts.
+pub(crate) fn numeric_cmp(a: &Bson, b: &Bson) -> Option<std::cmp::Ordering> {
+    let (va, vb) = (crate::index::bson_to_value(a)?, crate::index::bson_to_value(b)?);
+    if !crate::index::is_numeric_value(&va) || !crate::index::is_numeric_value(&vb) {
+        return None;
+    }
+    Some(va.cmp(&vb))
+}
+
+/// Does a filter operand match a stored field value?
+///
+/// Structural equality first — that is what it has always been, and it is what
+/// makes `{"a": null}` match a null field and two equal documents compare
+/// equal — then an exact numeric comparison, so a field stored as
+/// `Int32(1700000000)` is found by `{"ts": 1700000000.0}`.
+///
+/// A missing field matches nothing, as it always has: `cmp_op` already refuses
+/// every range operator for it, and `$eq` has never matched one.
+fn values_equal(field: Option<&Bson>, operand: &Bson) -> bool {
+    match field {
         None => false,
+        Some(v) => {
+            v == operand
+                || numeric_cmp(v, operand).is_some_and(|o| o == std::cmp::Ordering::Equal)
+        }
     }
 }
 
-fn bson_cmp(a: &Bson, b: &Bson) -> Option<std::cmp::Ordering> {
-    match (a, b) {
-        (Bson::Int32(a), Bson::Int32(b)) => Some(a.cmp(b)),
-        (Bson::Int64(a), Bson::Int64(b)) => Some(a.cmp(b)),
-        (Bson::Double(a), Bson::Double(b)) => a.partial_cmp(b),
-        (Bson::Int32(a), Bson::Double(b)) => (*a as f64).partial_cmp(b),
-        (Bson::Double(a), Bson::Int32(b)) => a.partial_cmp(&(*b as f64)),
-        (Bson::Int64(a), Bson::Double(b)) => (*a as f64).partial_cmp(b),
-        (Bson::Double(a), Bson::Int64(b)) => a.partial_cmp(&(*b as f64)),
-        (Bson::Int32(a), Bson::Int64(b)) => (*a as i64).cmp(b).into(),
-        (Bson::Int64(a), Bson::Int32(b)) => a.cmp(&(*b as i64)).into(),
-        (Bson::String(a), Bson::String(b)) => Some(a.cmp(b)),
-        (Bson::Boolean(a), Bson::Boolean(b)) => Some(a.cmp(b)),
-        // Range queries over timestamps are the common case for event logs.
-        // Without these, `$lt`/`$gt` on a datetime silently matched nothing
-        // here while working in the Python implementation.
-        (Bson::DateTime(a), Bson::DateTime(b)) => Some(a.cmp(b)),
-        (Bson::Timestamp(a), Bson::Timestamp(b)) => {
-            Some((a.time, a.increment).cmp(&(b.time, b.increment)))
-        }
-        (Bson::ObjectId(a), Bson::ObjectId(b)) => Some(a.cmp(b)),
-        (Bson::Binary(a), Bson::Binary(b)) => Some(a.bytes.cmp(&b.bytes)),
-        _ => None,
-    }
+/// Does a range comparison apply between two values at all?
+///
+/// This is all that is left of the old `bson_cmp`, which was a second, partial
+/// ordering: it listed the numeric arms itself (widening an `Int64` to `f64`,
+/// lossy above 2^53) and returned `None` for everything else. Comparison is now
+/// [`value_cmp`]'s job; this only decides whether to ask.
+fn comparable(a: &Bson, b: &Bson) -> bool {
+    same_type_class(a, b)
 }
 
 // ---------------------------------------------------------------------------
@@ -490,7 +523,7 @@ impl Query {
                 docs.sort_by(|a, b| {
                     let va = a.get(key);
                     let vb = b.get(key);
-                    let ord = sort_cmp(va.unwrap_or(&Bson::Null), vb.unwrap_or(&Bson::Null));
+                    let ord = value_cmp(va.unwrap_or(&Bson::Null), vb.unwrap_or(&Bson::Null));
                     if self.sort_desc { ord.reverse() } else { ord }
                 });
             }
@@ -526,7 +559,7 @@ impl Query {
                 })
                 .collect();
             keyed.sort_by(|(ka, _), (kb, _)| {
-                let ord = sort_cmp(ka.as_ref().unwrap_or(&Bson::Null), kb.as_ref().unwrap_or(&Bson::Null));
+                let ord = value_cmp(ka.as_ref().unwrap_or(&Bson::Null), kb.as_ref().unwrap_or(&Bson::Null));
                 if self.sort_desc { ord.reverse() } else { ord }
             });
             docs = keyed.into_iter().map(|(_, d)| d).collect();
@@ -892,12 +925,12 @@ impl AggFunc {
             // (`Iterator::max_by` would keep the last).
             AggFunc::Min(field) => docs.iter()
                 .filter_map(|d| d.get(field))
-                .reduce(|best, v| if sort_cmp(v, best).is_lt() { v } else { best })
+                .reduce(|best, v| if value_cmp(v, best).is_lt() { v } else { best })
                 .cloned()
                 .unwrap_or(Bson::Null),
             AggFunc::Max(field) => docs.iter()
                 .filter_map(|d| d.get(field))
-                .reduce(|best, v| if sort_cmp(v, best).is_gt() { v } else { best })
+                .reduce(|best, v| if value_cmp(v, best).is_gt() { v } else { best })
                 .cloned()
                 .unwrap_or(Bson::Null),
             AggFunc::Collect(field) => Bson::Array(
@@ -935,41 +968,84 @@ fn type_rank(v: &Bson) -> u8 {
     }
 }
 
-/// Total order used by `sort()` and by the `min`/`max` aggregations.
+/// The ONE ordering in this crate. Everything that compares two BSON values —
+/// filters, sorts, aggregations, and the regular indexes — goes through it.
 ///
-/// Unlike [`bson_cmp`] — which answers "is this range operator satisfied"
-/// and so refuses to compare across types — this must order *every* pair,
-/// or the sort is not a sort: treating incomparable values as equal is not
-/// transitive, and a column mixing nulls and numbers came back in an order
-/// that depended on the input.  Across types it follows [`type_rank`];
-/// numbers compare by value whatever their width, with NaN below every
-/// other number.  `moofile/query.py` (`sort_key`) mirrors this exactly.
-pub(crate) fn sort_cmp(a: &Bson, b: &Bson) -> std::cmp::Ordering {
+/// It had been three implementations that disagreed:
+///
+/// * `sort_cmp` — total, by value, "numbers compare by value whatever their
+///   width" (v1.3.0), with `Decimal128` ranked by TYPE;
+/// * `bson_cmp` — partial, by value for the numeric types it listed, and `None`
+///   (incomparable) for anything else, `Decimal128` included;
+/// * `Value`'s derived `Ord` — by enum VARIANT, so `I32(x) < I64(y)` always.
+///
+/// The third is what made an indexed `$gte` return 0 where a full scan returned
+/// every matching row: the index ordered by variant while the filter compared by
+/// value, and a pure range is an `IndexResult::Exact` the caller never re-checks.
+/// The equality fix made the filter and the index agree by having the filter
+/// delegate to `Value`; this finishes it by making `Value` the single authority
+/// for both, so neither the sort nor the filter can drift from it again.
+///
+/// # Why it is total
+///
+/// Every pair is ordered, because a sort that treats some pairs as equal is not a
+/// sort — "incomparable" is not transitive, and a column mixing nulls and numbers
+/// came back in an input-dependent order. The old `bson_cmp` returned `None` for
+/// exactly that reason, which is why it could not be the authority. Filters now
+/// use this total order and separately ask whether two values are in the same
+/// type class ([`same_type_class`]), which is the question `None` was standing in
+/// for.
+///
+/// # What it guarantees
+///
+/// * Numbers compare by value whatever their width, **exactly** — an integer and
+///   a double are compared through their exact values, so `2^53 + 1` and `2^53`
+///   stay distinct. Rounding would make equality non-transitive, and the indexes
+///   are `BTreeMap`s, which a non-transitive order corrupts silently.
+/// * `NaN` sorts below every other number; `+0.0` and `-0.0` are the same number.
+/// * Across types, [`type_rank`] decides, and it is MongoDB's order.
+/// * `Decimal128` is a NUMERIC type: it compares by value against integers and
+///   doubles, not by type rank. It used to be ranked above every type for
+///   sorting and treated as incomparable for filtering — two answers to one
+///   question about one type.
+pub(crate) fn value_cmp(a: &Bson, b: &Bson) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let (ra, rb) = (type_rank(a), type_rank(b));
     if ra != rb {
         return ra.cmp(&rb);
     }
     match (a, b) {
-        (Bson::Int32(_) | Bson::Int64(_), Bson::Int32(_) | Bson::Int64(_)) => {
-            bson_int(a).cmp(&bson_int(b))
-        }
-        (Bson::Decimal128(x), Bson::Decimal128(y)) => x.bytes().cmp(&y.bytes()),
-        (Bson::Decimal128(_), _) => Ordering::Greater,
-        (_, Bson::Decimal128(_)) => Ordering::Less,
+        // Rank 2 is the numeric group.
         _ if ra == 2 => {
-            let (x, y) = (bson_number(a).unwrap_or(f64::NAN), bson_number(b).unwrap_or(f64::NAN));
-            match (x.is_nan(), y.is_nan()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                (false, false) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+            // NaN sorts below every other number. This has to be decided BEFORE
+            // the exact/fallback split below, because the two halves disagree
+            // about it: the exact path knows NaN, the f64 fallback turns a NaN
+            // comparison into `None` and would have defaulted it to Equal — which
+            // made `NaN == Decimal128(1.5)` while `NaN < Int32(-1)`, i.e. a
+            // non-transitive order. A `BTreeMap` handed one of those is silently
+            // corrupt, and the regular indexes are exactly that.
+            let (na, nb) = (is_nan_value(a), is_nan_value(b));
+            match (na, nb) {
+                (true, true) => return Ordering::Equal,
+                (true, false) => return Ordering::Less,
+                (false, true) => return Ordering::Greater,
+                (false, false) => {}
+            }
+            match numeric_cmp(a, b) {
+                Some(o) => o,
+                // Neither is a type `Value` can key (Decimal128 today). Fall back
+                // to the f64 view rather than calling them equal: equal would sort
+                // two distinct values as one.
+                None => bson_number(a)
+                    .unwrap_or(f64::NAN)
+                    .partial_cmp(&bson_number(b).unwrap_or(f64::NAN))
+                    .unwrap_or(Ordering::Equal),
             }
         }
         (Bson::String(x) | Bson::Symbol(x), Bson::String(y) | Bson::Symbol(y)) => x.cmp(y),
         (Bson::Document(x), Bson::Document(y)) => {
             for ((ka, va), (kb, vb)) in x.iter().zip(y.iter()) {
-                let ord = ka.cmp(kb).then_with(|| sort_cmp(va, vb));
+                let ord = ka.cmp(kb).then_with(|| value_cmp(va, vb));
                 if ord.is_ne() {
                     return ord;
                 }
@@ -978,7 +1054,7 @@ pub(crate) fn sort_cmp(a: &Bson, b: &Bson) -> std::cmp::Ordering {
         }
         (Bson::Array(x), Bson::Array(y)) => {
             for (va, vb) in x.iter().zip(y.iter()) {
-                let ord = sort_cmp(va, vb);
+                let ord = value_cmp(va, vb);
                 if ord.is_ne() {
                     return ord;
                 }
@@ -986,22 +1062,59 @@ pub(crate) fn sort_cmp(a: &Bson, b: &Bson) -> std::cmp::Ordering {
             x.len().cmp(&y.len())
         }
         (Bson::Binary(x), Bson::Binary(y)) => x.bytes.cmp(&y.bytes),
-        (Bson::ObjectId(x), Bson::ObjectId(y)) => x.bytes().cmp(&y.bytes()),
+        (Bson::ObjectId(x), Bson::ObjectId(y)) => x.cmp(y),
         (Bson::Boolean(x), Bson::Boolean(y)) => x.cmp(y),
         (Bson::DateTime(x), Bson::DateTime(y)) => x.cmp(y),
-        (Bson::Timestamp(x), Bson::Timestamp(y)) => (x.time, x.increment).cmp(&(y.time, y.increment)),
+        (Bson::Timestamp(x), Bson::Timestamp(y)) => {
+            (x.time, x.increment).cmp(&(y.time, y.increment))
+        }
         (Bson::RegularExpression(x), Bson::RegularExpression(y)) => {
             (&x.pattern, &x.options).cmp(&(&y.pattern, &y.options))
         }
+        // Same type rank, no comparison defined for it (MinKey/MaxKey, or two
+        // Decimal128s `numeric_cmp` declined). Equal rather than a panic: the
+        // sort must terminate, and this arm is unreachable for the types that
+        // matter.
         _ => Ordering::Equal,
     }
 }
 
-fn bson_int(v: &Bson) -> i64 {
+/// Are two values in the same type class for comparison purposes?
+///
+/// This is the question `bson_cmp`'s `None` was standing in for. A filter operand
+/// of one type must not order against a field of another — `{"a": 5}` should not
+/// match a field holding `"5"`, and a missing field satisfies no range operator
+/// at all — but "must not order" is not the same as "incomparable everywhere",
+/// and conflating the two is why there were two orderings.
+fn same_type_class(a: &Bson, b: &Bson) -> bool {
+    type_rank(a) == type_rank(b)
+}
+
+
+/// A BSON value as an `f64`, for the places that need one and cannot use the
+/// exact ordering — aggregations, and ordering a type the index cannot key.
+///
+/// `Decimal128` is here because it shares the numeric type rank with the other
+/// numbers, so excluding it made `value_cmp` fall through to "equal" for every
+/// decimal-vs-number pair: `Decimal128("1.5")` sorted as the same value as
+/// `Int32(2)`. That is worse than the ordering it replaced, which at least
+/// ordered them (by type rank, wrongly, but deterministically).
+///
+/// **Lossy, and knowingly.** `bson::Decimal128` is a raw 16-byte wrapper with no
+/// public numeric API — its `ParsedDecimal128` is private — so the value is read
+/// back through its `Display` form. That is exact for the decimals retrieval and
+/// telemetry actually store, and rounds above 2^53. The *index* path is exact
+/// (`Value::cmp` compares through exact mantissas); this is the fallback for the
+/// types the index cannot key at all, and `Decimal128` is not indexable today.
+/// Is this a numeric value that is NaN?
+///
+/// `Double(NaN)` directly, or a `Decimal128` whose `Display` form is "NaN" —
+/// which is how bson renders a NaN decimal, since it exposes no numeric API.
+fn is_nan_value(v: &Bson) -> bool {
     match v {
-        Bson::Int32(i) => *i as i64,
-        Bson::Int64(i) => *i,
-        _ => 0,
+        Bson::Double(f) => f.is_nan(),
+        Bson::Decimal128(d) => d.to_string() == "NaN",
+        _ => false,
     }
 }
 
@@ -1010,6 +1123,10 @@ fn bson_number(v: &Bson) -> Option<f64> {
         Bson::Int32(i) => Some(*i as f64),
         Bson::Int64(i) => Some(*i as f64),
         Bson::Double(f) => Some(*f),
+        // Display gives the plain decimal form; parse it back. Unparseable
+        // (a NaN/Infinity decimal, which Display renders as "NaN") falls through
+        // to the caller's NaN handling rather than pretending to be zero.
+        Bson::Decimal128(d) => d.to_string().parse::<f64>().ok(),
         _ => None,
     }
 }
@@ -1165,6 +1282,120 @@ mod validation_tests {
         assert!(validate_filter(&doc! { "$not": { "a": 1 } }).is_ok());
         // A nested document that is not an operator doc is a plain equality.
         assert!(validate_filter(&doc! { "a": { "nested": 1 } }).is_ok());
+    }
+
+    /// A field of one type must not order against an operand of another.
+    ///
+    /// This is what `comparable`/`same_type_class` exist for. Without the guard
+    /// the total order would answer it — and answer it WRONG, because a total
+    /// order has to place a string somewhere relative to a number, and then
+    /// `{"a": {"$gt": 5}}` would match a field holding `"5"`. "Must not order"
+    /// is not the same as "incomparable everywhere", and conflating them is why
+    /// there were two orderings in the first place.
+    #[test]
+    fn a_filter_operand_does_not_order_against_a_different_type() {
+        // A string field must not satisfy a numeric range, in either direction.
+        for (stored, op) in [
+            (Bson::String("5".into()), "$gt"),
+            (Bson::String("5".into()), "$gte"),
+            (Bson::String("5".into()), "$lt"),
+            (Bson::String("5".into()), "$lte"),
+        ] {
+            let mut inner = bson::Document::new();
+            inner.insert(op, Bson::Int32(1));
+            let filter = doc! { "a": Bson::Document(inner) };
+            assert!(
+                !matches(&doc! { "a": stored.clone() }, &filter),
+                "{stored:?} should not satisfy {op} against a number"
+            );
+        }
+        // The same for a null field against a number, and a number against a
+        // null: neither is a meaningful range.
+        assert!(!matches(&doc! { "a": Bson::Null }, &doc! { "a": { "$gt": 5 } }));
+        assert!(!matches(&doc! { "a": Bson::Int32(5) }, &doc! { "a": { "$lt": Bson::Null } }));
+
+        // But the numeric types ARE one class, which is the other half of the
+        // same rule — that is what the equality fix established.
+        assert!(matches(
+            &doc! { "a": Bson::Int32(5) },
+            &doc! { "a": { "$gt": Bson::Double(4.0) } }
+        ));
+    }
+
+    /// One ordering, one answer: the same question asked through a sort, a
+    /// filter and an index must not produce three results. `Decimal128` is the
+    /// case that proved it — it was ranked above every type for sorting and
+    /// treated as incomparable for filtering.
+    #[test]
+    fn decimal128_is_a_numeric_type_everywhere() {
+        use std::cmp::Ordering::*;
+        let d = |s: &str| Bson::Decimal128(s.parse().unwrap());
+
+        // By value against the other numeric widths, not by type rank.
+        assert_eq!(value_cmp(&d("1.5"), &Bson::Int32(2)), Less);
+        assert_eq!(value_cmp(&Bson::Int32(2), &d("1.5")), Greater);
+        assert_eq!(value_cmp(&d("2.5"), &Bson::Double(2.5)), Equal);
+        assert_eq!(value_cmp(&d("-1.5"), &Bson::Int32(2)), Less);
+        assert_eq!(value_cmp(&d("1.5"), &d("2.5")), Less);
+        assert_eq!(value_cmp(&d("2.5"), &d("2.5")), Equal);
+        // A negative decimal is smaller, not "greater by type rank".
+        assert_eq!(value_cmp(&d("-99.5"), &Bson::Int32(-100)), Greater);
+
+        // And the filter path agrees with the sort path — that agreement is the
+        // whole point of having one ordering.
+        let stored = d("1.5");
+        assert!(cmp_op(Some(&stored), &Bson::Int32(2), Less));
+        assert!(!cmp_op(Some(&stored), &Bson::Int32(2), Greater));
+        assert!(cmp_op(Some(&stored), &Bson::Int64(1), Greater));
+    }
+
+    /// The ordering must stay total and transitive with `Decimal128` in the set.
+    /// A `BTreeMap` handed a non-transitive order is silently corrupt, and the
+    /// regular indexes are exactly that.
+    #[test]
+    fn ordering_is_total_with_decimal_in_the_set() {
+        let vals: Vec<Bson> = vec![
+            Bson::Null,
+            Bson::Boolean(true),
+            Bson::Int32(-1),
+            Bson::Int32(0),
+            Bson::Int64(5),
+            Bson::Double(5.0),
+            Bson::Double(f64::NAN),
+            Bson::Decimal128("1.5".parse().unwrap()),
+            Bson::Decimal128("5.0".parse().unwrap()),
+            Bson::Decimal128("-2.5".parse().unwrap()),
+            Bson::String("a".into()),
+        ];
+        for a in &vals {
+            assert_eq!(value_cmp(a, a), std::cmp::Ordering::Equal, "reflexivity {a:?}");
+            for b in &vals {
+                assert_eq!(
+                    value_cmp(a, b).reverse(),
+                    value_cmp(b, a),
+                    "antisymmetry {a:?} vs {b:?}"
+                );
+                for c in &vals {
+                    if value_cmp(a, b) == std::cmp::Ordering::Less
+                        && value_cmp(b, c) == std::cmp::Ordering::Less
+                    {
+                        assert_eq!(
+                            value_cmp(a, c),
+                            std::cmp::Ordering::Less,
+                            "order not transitive: {a:?} {b:?} {c:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut sorted = vals.clone();
+        sorted.sort_by(|a, b| value_cmp(a, b));
+        for w in sorted.windows(2) {
+            assert!(
+                value_cmp(&w[0], &w[1]) != std::cmp::Ordering::Greater,
+                "sorted output is not ordered: {w:?}"
+            );
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@
 /// entry all told) and every text posting another (~1.2 KB per document for
 /// one text field), so the indexes outweighed the documents several times
 /// over.  A row is 4 bytes.  `by_id` is the one place an id is stored.
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -35,7 +36,7 @@ const PARALLEL_THRESHOLD: usize = 4096;
 /// identifies a document only while that document is live.
 pub(crate) type Row = u32;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Value {
     Null, Bool(bool), I32(i32), I64(i64), Double(OrderedFloat), String(String),
     /// Milliseconds since the epoch.  Datetimes must be indexable or an
@@ -43,6 +44,201 @@ pub(crate) enum Value {
     /// and the query returns nothing.
     DateTime(i64),
     ObjectId([u8; 12]),
+}
+
+/// Ordering rank of a [`Value`].
+///
+/// The three numeric variants **share one rank** so they compare by value
+/// across widths; every other variant keeps the relative order the derived
+/// `Ord` used to give it (`PartialEq`/`Eq`/`PartialOrd`/`Ord` are implemented
+/// below rather than derived, for exactly that reason).
+fn value_rank(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::I32(_) | Value::I64(_) | Value::Double(_) => 2,
+        Value::String(_) => 3,
+        Value::DateTime(_) => 4,
+        Value::ObjectId(_) => 5,
+    }
+}
+
+pub(crate) fn is_numeric_value(v: &Value) -> bool {
+    matches!(v, Value::I32(_) | Value::I64(_) | Value::Double(_))
+}
+
+/// Is this `Value` at the highest type rank, i.e. is there nothing above it?
+///
+/// `ObjectId` is the top of the indexable set: `bson_to_value` has no variant
+/// above it, so a range starting at one cannot walk into a higher type.
+fn is_top_rank_value(v: &Value) -> bool {
+    matches!(v, Value::ObjectId(_))
+}
+
+/// A numeric [`Value`] taken apart so that nothing is rounded.
+///
+/// An integer becomes `±integer × 2^0`. A `Double` becomes its exact value
+/// `±mantissa × 2^exponent`, read straight out of the IEEE-754 bits. Comparing
+/// those two forms needs no conversion through `f64`, so `2^53 + 1` and `2^53`
+/// stay distinct.
+///
+/// Exactness is a precondition here, not a nicety. Compare an integer to a
+/// double by rounding the integer and the relation stops being transitive:
+/// `Int(2^53+1) == Double(2^53)` and `Double(2^53) == Int(2^53)` while
+/// `Int(2^53+1) != Int(2^53)`. A `BTreeMap` handed a non-transitive order is
+/// silently corrupt rather than loudly wrong, and the regular indexes are
+/// exactly that — one `BTreeMap<Value, Postings>` per indexed field.
+#[derive(Debug, Clone, Copy)]
+enum Exact {
+    /// `NaN`, which sorts below every other number (the rule `sort_cmp` uses).
+    Nan,
+    NegInfinity,
+    PosInfinity,
+    /// A finite quantity: `neg ? -1 : 1` × `mant × 2^exp`.
+    Finite { neg: bool, mant: u128, exp: i32 },
+}
+
+impl Exact {
+    /// Only ever called on the numeric variants — `Value::cmp` guarantees it
+    /// by checking `value_rank` first.
+    fn of(v: &Value) -> Exact {
+        match v {
+            Value::I32(i) => Exact::Finite { neg: *i < 0, mant: i.unsigned_abs() as u128, exp: 0 },
+            Value::I64(i) => Exact::Finite { neg: *i < 0, mant: i.unsigned_abs() as u128, exp: 0 },
+            Value::Double(OrderedFloat(f)) => {
+                let f = *f;
+                if f.is_nan() {
+                    return Exact::Nan;
+                }
+                if f.is_infinite() {
+                    return if f > 0.0 { Exact::PosInfinity } else { Exact::NegInfinity };
+                }
+                let bits = f.to_bits();
+                let neg = bits >> 63 == 1;
+                let biased = ((bits >> 52) & 0x7ff) as i32;
+                let frac = (bits & ((1u64 << 52) - 1)) as u128;
+                if biased == 0 {
+                    // Zero or subnormal: `frac × 2^-1074`, no implicit bit.
+                    Exact::Finite { neg, mant: frac, exp: -1074 }
+                } else {
+                    // Normal: `(2^52 + frac) × 2^(biased - 1075)`.
+                    Exact::Finite { neg, mant: frac | (1u128 << 52), exp: biased - 1075 }
+                }
+            }
+            _ => unreachable!("Exact::of is only called on the numeric variants"),
+        }
+    }
+}
+
+/// Compare two non-negative magnitudes `am × 2^ae` and `bm × 2^be` exactly.
+///
+/// Both are brought to a common exponent with a checked shift. A shift of 128
+/// or more is decided without computing it: the scaled side's mantissa is at
+/// least 1, so it is worth at least `2^128`, and the other side is under
+/// `2^128` whatever its mantissa.
+fn cmp_magnitudes(am: u128, ae: i32, bm: u128, be: i32) -> Ordering {
+    if am == 0 && bm == 0 {
+        return Ordering::Equal;
+    }
+    if am == 0 {
+        return Ordering::Less;
+    }
+    if bm == 0 {
+        return Ordering::Greater;
+    }
+    let (d, scale_left) = if ae <= be {
+        // a is the smaller exponent: raise b to a's, then compare am vs bm×2^d
+        (be - ae, false)
+    } else {
+        // b is the smaller exponent: raise a to b's, then compare am×2^d vs bm
+        (ae - be, true)
+    };
+    if d >= 128 {
+        return if scale_left { Ordering::Greater } else { Ordering::Less };
+    }
+    let d = d as u32;
+    if scale_left {
+        match am.checked_shl(d) {
+            Some(s) => s.cmp(&bm),
+            // Overflowed, so the true value is at least 2^128 and beats bm.
+            None => Ordering::Greater,
+        }
+    } else {
+        match bm.checked_shl(d) {
+            Some(s) => am.cmp(&s),
+            None => Ordering::Less,
+        }
+    }
+}
+
+/// Exact ordering of two numeric [`Value`]s. `NaN` sorts below every other
+/// number; `+0.0` and `-0.0` are the same number.
+fn cmp_numeric(a: &Value, b: &Value) -> Ordering {
+    use Ordering::*;
+    let (ea, eb) = (Exact::of(a), Exact::of(b));
+    match (ea, eb) {
+        (Exact::Nan, Exact::Nan) => Equal,
+        (Exact::Nan, _) => Less,
+        (_, Exact::Nan) => Greater,
+        (Exact::NegInfinity, Exact::NegInfinity) => Equal,
+        (Exact::NegInfinity, _) => Less,
+        (_, Exact::NegInfinity) => Greater,
+        (Exact::PosInfinity, Exact::PosInfinity) => Equal,
+        (Exact::PosInfinity, _) => Greater,
+        (_, Exact::PosInfinity) => Less,
+        (
+            Exact::Finite { neg: an, mant: am, exp: ae },
+            Exact::Finite { neg: bn, mant: bm, exp: be },
+        ) => {
+            if am == 0 && bm == 0 {
+                return Equal;
+            }
+            if an != bn {
+                return if an { Less } else { Greater };
+            }
+            let ord = cmp_magnitudes(am, ae, bm, be);
+            // Two negatives: the larger magnitude is the smaller number.
+            if an { ord.reverse() } else { ord }
+        }
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Value {}
+
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> Ordering {
+        use Ordering::*;
+        let (ra, rb) = (value_rank(self), value_rank(other));
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+        // Within a rank: rank 2 is the numeric group, everything else is one
+        // variant. The catch-arms are unreachable by construction — they are
+        // here so a future variant that forgets `value_rank` degrades to
+        // "same key" instead of panicking inside an ordering, which is the
+        // worse failure by far.
+        match (self, other) {
+            (Value::I32(_), _) | (Value::I64(_), _) | (Value::Double(_), _) => cmp_numeric(self, other),
+            (Value::Null, Value::Null) => Equal,
+            (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+            (Value::String(a), Value::String(b)) => a.cmp(b),
+            (Value::DateTime(a), Value::DateTime(b)) => a.cmp(b),
+            (Value::ObjectId(a), Value::ObjectId(b)) => a.cmp(b),
+            _ => Equal,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -438,6 +634,20 @@ pub(crate) struct IndexManager {
     free: Vec<Row>,
     pub(crate) regular: BTreeMap<String, BTreeMap<Value, Postings>>,
     pub(crate) regular_fields: Vec<String>,
+    /// Highest type rank ever seen in each regular index, as a high-water mark.
+    ///
+    /// A range with a lower bound cannot be reported `Exact` if the index also
+    /// holds values of a HIGHER rank: `Value`'s order walks past the bound's rank
+    /// into those, and they are not matches. Knowing the ceiling per field is
+    /// what keeps that check off the hot path — a field that has only ever held
+    /// numbers can never over-include, so its ranges stay `Exact` and are not
+    /// re-verified row by row.
+    ///
+    /// Deliberately monotonic: a removal does not lower it, because lowering it
+    /// would mean rescanning the field to find the new maximum, and being wrong
+    /// in this direction is a missed optimisation, never a wrong answer. A field
+    /// that once held a string stays verified against until `reindex`.
+    max_rank: BTreeMap<String, u8>,
     pub(crate) vector_fields: Vec<(String, usize)>,
     pub(crate) vector_data: BTreeMap<String, VectorMatrix>,
     pub(crate) text_indexes: BTreeMap<String, TextIndex>,
@@ -457,11 +667,12 @@ impl IndexManager {
     pub fn new(regular_fields: &[String], vector_fields: &[(String, usize)], text_fields: &[String]) -> Self {
         let mut regular = BTreeMap::new();
         for f in regular_fields { regular.insert(f.clone(), BTreeMap::new()); }
+        let max_rank = BTreeMap::new();
         let mut text_indexes = BTreeMap::new();
         for f in text_fields { text_indexes.insert(f.clone(), TextIndex::new()); }
         Self {
             by_id: BTreeMap::new(), docs: Vec::new(), free: Vec::new(),
-            regular, regular_fields: regular_fields.to_vec(),
+            regular, regular_fields: regular_fields.to_vec(), max_rank,
             vector_fields: vector_fields.to_vec(), vector_data: BTreeMap::new(),
             text_indexes, text_fields: text_fields.to_vec(),
             vectors_stale: true,
@@ -502,6 +713,15 @@ impl IndexManager {
         free.reverse();
         Some(Self {
             by_id, docs, free,
+            max_rank: {
+                let mut m = BTreeMap::new();
+                for (field, map) in &regular {
+                    if let Some(top) = map.keys().map(value_rank).max() {
+                        m.insert(field.clone(), top);
+                    }
+                }
+                m
+            },
             regular, regular_fields,
             vector_fields, vector_data,
             text_indexes, text_fields,
@@ -581,6 +801,11 @@ impl IndexManager {
         for field in &self.regular_fields {
             if let Ok(Some(val)) = raw.get(field) {
                 if let Some(key) = raw_bson_to_value(val) {
+                    let rank = value_rank(&key);
+                    let seen = self.max_rank.entry(field.clone()).or_insert(rank);
+                    if rank > *seen {
+                        *seen = rank;
+                    }
                     let map = self.regular.entry(field.clone()).or_default();
                     match map.get_mut(&key) {
                         Some(p) => p.insert(row),
@@ -738,6 +963,7 @@ impl IndexManager {
 
     pub fn clear(&mut self) {
         for map in self.regular.values_mut() { map.clear(); }
+        self.max_rank.clear();
         for ti in self.text_indexes.values_mut() { ti.clear(); }
         self.vector_data.clear();
         self.by_id.clear();
@@ -797,15 +1023,28 @@ impl IndexManager {
                 }
                 let is_pure_range = ops.keys().all(|k| matches!(k.as_str(), "$gt"|"$gte"|"$lt"|"$lte"));
                 if is_pure_range {
+                    let lower = ops.get("$gt").or(ops.get("$gte"));
                     let rows = self.lookup_range_rows(field,
-                        ops.get("$gt").or(ops.get("$gte")), ops.contains_key("$gte"),
+                        lower, ops.contains_key("$gte"),
                         ops.get("$lt").or(ops.get("$lte")), ops.contains_key("$lte"))?;
                     // With both `$gt` and `$gte` (or `$lt` and `$lte`) the
                     // lookup takes one value with the other's inclusivity — a
                     // superset, so it is only safe as candidates.
                     let doubled = (ops.contains_key("$gt") && ops.contains_key("$gte"))
                         || (ops.contains_key("$lt") && ops.contains_key("$lte"));
-                    return Some(if doubled { IndexResult::Candidates(rows) } else { IndexResult::Exact(rows) });
+                    // A lower bound below the top type rank also cannot be Exact:
+                    // the BTreeMap range walks past its own rank into the types
+                    // above it, and those rows are not matches (see
+                    // `range_may_over_include`). Reporting it as Exact let an
+                    // indexed `{"a": {"$gte": 1}}` return a string-valued row
+                    // that a scan correctly excluded — adding an index changed
+                    // the answer.
+                    let over_includes = self.range_may_over_include(field, lower);
+                    return Some(if doubled || over_includes {
+                        IndexResult::Candidates(rows)
+                    } else {
+                        IndexResult::Exact(rows)
+                    });
                 }
                 if let Some(eq_val) = ops.get("$eq") {
                     return Some(IndexResult::Candidates(self.lookup_exact_rows(field, eq_val)?));
@@ -842,16 +1081,52 @@ impl IndexManager {
     pub fn lookup_range_rows(&self, field: &str, min_val: Option<&bson::Bson>, min_inclusive: bool,
                              max_val: Option<&bson::Bson>, max_inclusive: bool) -> Option<Vec<Row>> {
         let idx = self.regular.get(field)?;
-        let min = match min_val.and_then(bson_to_value) {
-            Some(k) if min_inclusive => Bound::Included(k), Some(k) => Bound::Excluded(k), None => Bound::Unbounded,
+        // An operand this index cannot key must decline the index, not become
+        // "unbounded". Conflating the two silently widened the range and handed
+        // back rows the filter excludes — and a pure range is reported as
+        // `IndexResult::Exact`, which the caller trusts without verifying.
+        let min = match min_val {
+            None => Bound::Unbounded,
+            Some(v) => match bson_to_value(v) {
+                Some(k) if min_inclusive => Bound::Included(k),
+                Some(k) => Bound::Excluded(k),
+                None => return None,
+            },
         };
-        let max = match max_val.and_then(bson_to_value) {
-            Some(k) if max_inclusive => Bound::Included(k), Some(k) => Bound::Excluded(k), None => Bound::Unbounded,
+        let max = match max_val {
+            None => Bound::Unbounded,
+            Some(v) => match bson_to_value(v) {
+                Some(k) if max_inclusive => Bound::Included(k),
+                Some(k) => Bound::Excluded(k),
+                None => return None,
+            },
         };
         let mut rows = Vec::new();
         if range_is_empty(&min, &max) { return Some(rows); }
         for (_, p) in idx.range((min, max)) { p.extend_into(&mut rows); }
         Some(rows)
+    }
+
+    /// Can a range with this lower bound walk past its own type rank?
+    ///
+    /// `Value`'s order is a total order over type ranks — numbers < strings <
+    /// documents < … — so the BTreeMap range `[I32(1), ∞)` does not stop at the
+    /// numbers: it keeps going into the strings. Those rows are NOT matches, so
+    /// a range like that cannot be reported as `IndexResult::Exact` (which the
+    /// caller trusts without re-checking) and has to be candidates.
+    ///
+    /// Upper bounds are unaffected — `(-∞, x]` cannot walk into higher ranks —
+    /// and a bound at the top rank has nothing above it to walk into.
+    pub(crate) fn range_may_over_include(&self, field: &str, min_val: Option<&bson::Bson>) -> bool {
+        let Some(v) = min_val.and_then(bson_to_value) else { return false };
+        let bound_rank = value_rank(&v);
+        if is_top_rank_value(&v) {
+            return false;
+        }
+        // Only when the field has actually held something above the bound. A
+        // uniformly-numeric field — the common case, and the shape a time-range
+        // query hits — can never over-include, so its range stays Exact.
+        self.max_rank.get(field).is_some_and(|&ceiling| ceiling > bound_rank)
     }
 
     /// Plan an `_id` condition against `by_id` directly.  Returns the
@@ -1032,7 +1307,7 @@ fn raw_text_index_value(val: RawBsonRef) -> Option<String> {
 /// Mirror of `raw_bson_to_value` for already-decoded `&bson::Bson` values —
 /// still used by filter-side lookups (`lookup_exact_ids`/`lookup_range_ids`
 /// take a query filter's `&Bson`, not a stored document's raw bytes).
-fn bson_to_value(v: &bson::Bson) -> Option<Value> {
+pub(crate) fn bson_to_value(v: &bson::Bson) -> Option<Value> {
     match v {
         bson::Bson::Null => Some(Value::Null), bson::Bson::Boolean(b) => Some(Value::Bool(*b)),
         bson::Bson::Int32(i) => Some(Value::I32(*i)), bson::Bson::Int64(i) => Some(Value::I64(*i)),
@@ -1114,6 +1389,179 @@ mod tests {
         let mut im = m(); im.add(doc!{"_id":"a","age":20}); im.add(doc!{"_id":"b","age":30}); im.add(doc!{"_id":"c","age":40});
         assert_eq!(names(&im, &im.lookup_range_rows("age",Some(&bson::Bson::Int32(25)),true,Some(&bson::Bson::Int32(35)),true).unwrap()), ["b"]);
     }
+
+    /// A range must not reach into type ranks above its own bound.
+    ///
+    /// `Value`'s order is total over type ranks, so the BTreeMap range
+    /// `[I32(1), ∞)` walks past the numbers into the strings. Those rows are not
+    /// matches — the filter's `comparable()` guard refuses to order a string
+    /// against a number — so the range must be reported as candidates and
+    /// re-checked, not as `Exact`. Measured through the Python binding before
+    /// the fix: an indexed `{"a": {"$gte": 1}}` returned the string row that a
+    /// full scan correctly excluded. Adding an index changed the answer.
+    #[test]
+    fn a_range_does_not_reach_into_higher_type_ranks() {
+        let mut im = m();
+        im.add(doc! { "_id": "num", "age": 99 });
+        im.add(doc! { "_id": "str", "age": "5" });
+
+        // The mixed field: the ceiling is above the bound, so candidates.
+        let r = im.try_index(&doc! { "age": { "$gte": 1 } }).unwrap();
+        assert!(
+            matches!(r, IndexResult::Candidates(_)),
+            "a lower-bounded range on a mixed-type field must be re-checked, got {r:?}"
+        );
+        // …and the re-check excludes the string.
+        let matched = im.get_matching(&doc! { "age": { "$gte": 1 } });
+        let kept: Vec<&str> = matched
+            .iter()
+            .filter_map(|d| d.get_str("_id").ok())
+            .collect();
+        assert_eq!(kept, ["num"], "the string row leaked through the index");
+
+        // An upper bound cannot walk anywhere, so it stays Exact even on a mixed
+        // field — (-inf, x] has no ranks above it to fall into.
+        let r = im.try_index(&doc! { "age": { "$lte": 1000 } }).unwrap();
+        assert!(matches!(r, IndexResult::Exact(_)), "got {r:?}");
+    }
+
+    /// A uniformly-typed field must keep its ranges `Exact`.
+    ///
+    /// This is the other half of the ceiling: without it, every time-range query
+    /// on a numeric field would be re-verified row by row, which is the cost the
+    /// index exists to avoid.
+    #[test]
+    fn a_homogeneous_field_keeps_its_ranges_exact() {
+        let mut im = m();
+        for i in 0..10 {
+            im.add(doc! { "_id": i.to_string(), "age": i * 10 });
+        }
+        let r = im.try_index(&doc! { "age": { "$gt": 25 } }).unwrap();
+        assert!(
+            matches!(r, IndexResult::Exact(_)),
+            "a numeric-only field must not lose the Exact path, got {r:?}"
+        );
+    }
+
+    /// The numeric group orders by value across widths, and exactly.
+    #[test]
+    fn numeric_values_compare_by_value_across_widths() {
+        let n = |b: bson::Bson| bson_to_value(&b).unwrap();
+        let (a, b, c) = (
+            n(bson::Bson::Int32(5)),
+            n(bson::Bson::Int64(5)),
+            n(bson::Bson::Double(5.0)),
+        );
+        assert_eq!(a, b, "Int32(5) and Int64(5) are the same number");
+        assert_eq!(a, c, "Int32(5) and Double(5.0) are the same number");
+        assert_eq!(b, c);
+        assert_eq!(a.cmp(&c), Ordering::Equal);
+
+        // 2^53+1 and 2^53 are distinct. A comparison that rounded the integer
+        // to f64 would call these equal — and that rounding is exactly what
+        // makes an ordering non-transitive.
+        let big = n(bson::Bson::Int64((1i64 << 53) + 1));
+        let boundary = n(bson::Bson::Double((1i64 << 53) as f64));
+        assert_ne!(big, boundary);
+        assert_eq!(big.cmp(&boundary), Ordering::Greater);
+        assert_eq!(boundary.cmp(&big), Ordering::Less);
+
+        // Signed zero, negatives, NaN, the infinities, and subnormals.
+        assert_eq!(n(bson::Bson::Double(-0.0)), n(bson::Bson::Int32(0)));
+        assert_eq!(n(bson::Bson::Int64(-5)).cmp(&n(bson::Bson::Double(5.0))), Ordering::Less);
+        assert_eq!(n(bson::Bson::Double(-5.0)).cmp(&n(bson::Bson::Int32(-5))), Ordering::Equal);
+        let nan = n(bson::Bson::Double(f64::NAN));
+        assert_eq!(nan, nan);
+        assert_eq!(nan.cmp(&n(bson::Bson::Int64(i64::MIN))), Ordering::Less);
+        assert_eq!(
+            n(bson::Bson::Double(f64::INFINITY)).cmp(&n(bson::Bson::Int64(i64::MAX))),
+            Ordering::Greater
+        );
+        assert_eq!(
+            n(bson::Bson::Double(f64::NEG_INFINITY)).cmp(&n(bson::Bson::Int64(i64::MIN))),
+            Ordering::Less
+        );
+        assert_eq!(
+            n(bson::Bson::Double(5e-324)).cmp(&n(bson::Bson::Int32(0))),
+            Ordering::Greater,
+            "a subnormal must not collapse into zero"
+        );
+        assert_eq!(
+            n(bson::Bson::Double(-5e-324)).cmp(&n(bson::Bson::Int32(0))),
+            Ordering::Less
+        );
+    }
+
+    /// The ordering has to be a **total** order. The regular indexes are
+    /// `BTreeMap<Value, Postings>`, and a non-transitive order corrupts that
+    /// silently — entries go missing or land under the wrong key with no error
+    /// anywhere — so the algebra is checked directly, over a set that includes
+    /// the values where a rounded comparison breaks.
+    #[test]
+    fn numeric_order_is_a_total_order() {
+        let vals: Vec<Value> = [
+            bson::Bson::Int32(0), bson::Bson::Int32(-1), bson::Bson::Int32(5),
+            bson::Bson::Int64(5), bson::Bson::Int64(i64::MIN), bson::Bson::Int64(i64::MAX),
+            bson::Bson::Int64((1i64 << 53) + 1), bson::Bson::Int64(-(1i64 << 53) - 1),
+            bson::Bson::Double(5.0), bson::Bson::Double(-0.0), bson::Bson::Double(0.0),
+            bson::Bson::Double(1.5), bson::Bson::Double(-1.5),
+            bson::Bson::Double((1i64 << 53) as f64),
+            bson::Bson::Double((1i64 << 53) as f64 * 2.0),
+            bson::Bson::Double(5e-324), bson::Bson::Double(-5e-324),
+            bson::Bson::Double(f64::NAN), bson::Bson::Double(f64::INFINITY),
+            bson::Bson::Double(f64::NEG_INFINITY),
+        ]
+        .iter()
+        .map(|b| bson_to_value(b).unwrap())
+        .collect();
+
+        for a in &vals {
+            assert_eq!(a.cmp(a), Ordering::Equal, "reflexivity: {a:?}");
+            for b in &vals {
+                assert_eq!(a.cmp(b).reverse(), b.cmp(a), "antisymmetry: {a:?} vs {b:?}");
+                assert_eq!(a.partial_cmp(b), Some(a.cmp(b)), "PartialOrd must agree with Ord");
+                assert_eq!(a.eq(b), a.cmp(b) == Ordering::Equal, "Eq must agree with Ord");
+                for c in &vals {
+                    // Equality has to be an equivalence relation, or a BTreeMap
+                    // can hold two keys that compare Equal to each other.
+                    if a.cmp(b) == Ordering::Equal && b.cmp(c) == Ordering::Equal {
+                        assert_eq!(a.cmp(c), Ordering::Equal, "equality not transitive: {a:?} {b:?} {c:?}");
+                    }
+                    if a.cmp(b) == Ordering::Less && b.cmp(c) == Ordering::Less {
+                        assert_eq!(a.cmp(c), Ordering::Less, "order not transitive: {a:?} {b:?} {c:?}");
+                    }
+                }
+            }
+        }
+
+        let mut sorted = vals.clone();
+        sorted.sort();
+        for w in sorted.windows(2) {
+            assert!(w[0] <= w[1], "sorted output is not ordered: {w:?}");
+        }
+    }
+
+    /// A range bound the index cannot key must decline the index rather than
+    /// become "unbounded", which would silently widen the range and hand back
+    /// rows the filter excludes — and a pure range is reported as
+    /// `IndexResult::Exact`, which the caller trusts without verifying.
+    #[test]
+    fn an_unkeyable_range_bound_declines_the_index() {
+        let mut im = m();
+        for i in 0..10 {
+            im.add(doc! { "_id": i.to_string(), "age": i * 10 });
+        }
+        // Decimal128 is not an indexable Value, so `bson_to_value` gives None.
+        let d128 = bson::Bson::Decimal128("1".parse().unwrap());
+        assert!(
+            im.lookup_range_rows("age", Some(&d128), true, None, false).is_none(),
+            "an unkeyable lower bound must decline the index, not widen the range"
+        );
+        assert!(im.lookup_range_rows("age", None, false, Some(&d128), true).is_none());
+        // A genuinely absent bound is still unbounded, not a decline.
+        assert!(im.lookup_range_rows("age", None, false, None, false).is_some());
+    }
+
     #[test] fn try_exact_eq() { let mut im=m(); im.add(doc!{"_id":"x","email":"x@y.com"}); let r=im.try_index(&doc!{"email":"x@y.com"}).unwrap(); assert!(matches!(&r, IndexResult::Exact(_))); assert_eq!(names(&im, r.rows()), ["x"]); }
     #[test] fn try_exact_range() { let mut im=m(); for i in 0..10{im.add(doc!{"_id":i.to_string(),"age":i*10});} let r=im.try_index(&doc!{"age":{"$gt":25,"$lt":55}}).unwrap(); assert!(matches!(&r, IndexResult::Exact(_))); let mut v=names(&im, r.rows());v.sort();assert_eq!(v,vec!["3","4","5"]);}
     #[test] fn try_candidates_multi() { let mut im=m(); im.add(doc!{"_id":"a","email":"x@y.com","status":"active"}); let r=im.try_index(&doc!{"email":"x@y.com","status":"active"}).unwrap(); assert!(matches!(&r, IndexResult::Candidates(_))); }

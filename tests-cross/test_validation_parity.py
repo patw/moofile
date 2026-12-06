@@ -51,6 +51,93 @@ def test_indexed_and_unindexed_paths_agree(make_collection):
 
 
 # ---------------------------------------------------------------------------
+# Numeric widths — the same number is the same number
+# ---------------------------------------------------------------------------
+#
+# The Rust core compared $eq/$ne/$in/$nin with BSON *structural* equality and
+# keyed its index by enum variant, while $gt/$lt went through a value
+# comparison and the pure-Python backend has always used Python's `==` (where
+# 7 == 7.0). So on a field holding Int32(7), `{"n": 7.0}` matched nothing in
+# the Rust core — and matched nothing *from the index* where the full scan
+# found the row. The backends disagreed in both directions; numbers now
+# compare by value in both.
+#
+# Booleans are deliberately not covered: Python treats True as 1, so the two
+# backends differ there for a reason that has nothing to do with numerics.
+
+
+@pytest.mark.parametrize("stored,operand", [
+    (7, 7.0), (7.0, 7), (7, 7), (7.0, 7.0),
+])
+def test_equality_across_numeric_widths(make_collection, stored, operand):
+    db = make_collection(indexes=["n"])
+    db.insert({"_id": "a", "n": stored})
+    db.insert({"_id": "b", "n": 99})
+    got = sorted(d["_id"] for d in db.find({"n": operand}).to_list())
+    assert got == ["a"], f"stored {stored!r}, queried as {operand!r} -> {got}"
+    db.close()
+
+
+@pytest.mark.parametrize("stored,operand", [(7, 7.0), (7.0, 7)])
+def test_ne_in_nin_across_numeric_widths(make_collection, stored, operand):
+    db = make_collection(indexes=["n"])
+    db.insert({"_id": "a", "n": stored})
+    db.insert({"_id": "b", "n": 99})
+    assert sorted(d["_id"] for d in db.find({"n": {"$ne": operand}}).to_list()) == ["b"]
+    assert sorted(d["_id"] for d in db.find({"n": {"$in": [operand, 1234]}}).to_list()) == ["a"]
+    assert sorted(d["_id"] for d in db.find({"n": {"$nin": [operand, 1234]}}).to_list()) == ["b"]
+    db.close()
+
+
+def test_range_boundary_is_inclusive_across_widths(make_collection):
+    """The boundary of a range is the document a time window is about.
+
+    `$gte`/`$lte` fell back to structural equality for the equal case, so
+    `{"n": {"$gte": 10.0}}` silently dropped the document stored as Int32(10).
+    """
+    db = make_collection(indexes=["n"])
+    db.insert({"_id": "a", "n": 10})
+    db.insert({"_id": "b", "n": 20})
+    db.insert({"_id": "c", "n": 30})
+    assert sorted(d["_id"] for d in db.find({"n": {"$gte": 10.0}}).to_list()) == ["a", "b", "c"]
+    assert sorted(d["_id"] for d in db.find({"n": {"$lte": 30.0}}).to_list()) == ["a", "b", "c"]
+    assert sorted(d["_id"] for d in db.find({"n": {"$gt": 10.0}}).to_list()) == ["b", "c"]
+    db.close()
+
+
+def test_indexed_and_scanned_agree_across_widths(make_collection):
+    """The failure was the two paths disagreeing, not either being uniformly
+    wrong: on an Int32 field `{"n": {"$gte": 110.0}}` returned every matching
+    row from a full scan and *none* from the index — and a pure range is
+    reported as an exact answer the caller never re-checks."""
+    indexed = make_collection("widths-indexed.bson", indexes=["n"])
+    scanned = make_collection("widths-scanned.bson")
+    for db in (indexed, scanned):
+        for i in range(20):
+            db.insert({"_id": f"{i:02}", "n": 100 + i})
+
+    cases = [
+        {"n": 110},
+        {"n": 110.0},
+        {"n": {"$gte": 110}},
+        {"n": {"$gte": 110.0}},
+        {"n": {"$lte": 110.0}},
+        {"n": {"$gt": 110.0}},
+        {"n": {"$lt": 110}},
+        {"n": {"$in": [110, 111.0]}},
+        {"n": {"$nin": [110.0]}},
+        {"n": {"$ne": 110.0}},
+    ]
+    for q in cases:
+        a = sorted(d["_id"] for d in indexed.find(q).to_list())
+        b = sorted(d["_id"] for d in scanned.find(q).to_list())
+        assert a == b, f"indexed and scanned disagree on {q!r}: {a} vs {b}"
+        assert a, f"{q!r} matched nothing on either path"
+    indexed.close()
+    scanned.close()
+
+
+# ---------------------------------------------------------------------------
 # _id typing
 # ---------------------------------------------------------------------------
 
