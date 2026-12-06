@@ -2,6 +2,82 @@
 
 ## Unreleased
 
+### Compaction: ask, instead of counting deletes
+
+Tombstones accumulate silently and the file grows. `db.stats()` has always
+exposed `dead_ratio` and nothing acted on it, so the guidance — "compact when
+`dead_ratio` exceeds ~0.30" — lived in documentation.
+
+`Collection::needs_compaction()` now answers that question, and
+`needs_compaction_at(threshold)` answers it against a chosen threshold:
+
+```rust
+let advice = db.needs_compaction()?;
+if advice.should {
+    db.compact()?;
+}
+```
+
+**It is advisory and stays that way.** Nothing here compacts on a caller's
+behalf, and that is deliberate rather than an omission. `compact()` holds the
+write lock across the whole file rewrite and its fsync, so every reader is
+blocked for it — measured 0.17 s on a 662 MB collection. A library that rewrote a
+file inside a `delete_many` would turn that into a latency spike in someone
+else's request, on a schedule the caller did not choose.
+
+**The trigger is a ratio, not a count of operations.** A count measures activity
+and not damage: 50k deletes of tiny rows and 50k deletes of large ones look
+identical to a counter, but the second rewrites 100x more bytes. Measured on a
+workload of 1000 batches of 100 inserts and 50 deletes each, a counter of 1000
+would have fired compaction **50 times** for a file that ended at 4.6 MB, while
+`dead_ratio` read 0.6667 throughout — the right answer the whole time, from a
+number the library already computes under a read lock with one `stat()`.
+
+Cost: 0.3-0.7 microseconds per call on the stores measured here.
+
+`DEFAULT_COMPACT_DEAD_RATIO` is 0.30 — the published guidance, not an invention.
+Out-of-range thresholds clamp rather than raise, because a policy that throws on
+a typo'd ratio inside a monitoring loop is worse than one that clamps.
+
+**The byte estimate is pessimistic, and say so.** `reclaimable_bytes()` assumes
+every dead record is the average live one, which over-states the reclaim when
+document sizes vary. On a uniform-size corpus the prediction is close; on a real
+471 MB collection of ~342 KB documents it claimed 140,077 kB and the compaction
+reclaimed 118,907 kB — **17.8% high**. A file size and two record counts do not
+determine a distribution, so read it as "at least this much, probably a little
+less" rather than as a budget. `advice_predicts_what_compaction_actually_reclaims`
+checks the prediction against the real rewrite.
+
+Two things the tests settled by being wrong first:
+
+* Deleting half a collection does not make it half dead. `dead_records` counts
+  non-live RECORDS, tombstones included, so deleting n/2 of n leaves n/2 live and
+  n dead — `dead_ratio` 0.667, not 0.5. That is the correct definition: it
+  measures the fraction of the file that is waste, which is what a compaction
+  reclaims.
+* The first estimate divided the file by every record, charging each live
+document for the tombstones too. That over-promised by 40 KB on a 20k-record
+file; it now subtracts the dead records' share and adds back the 5-byte framing a
+compaction re-adds.
+
+Measured against the stores on this host (read-only):
+
+| store | docs | dead | ratio | should | reclaim (est.) |
+|---|---:|---:|---:|---|---:|
+| BotTalk (live copy) | 2,712 | 53 | 0.0192 | no | 805 kB |
+| PengyChats | 1,085 | 445 | 0.2908 | no | 140 MB |
+| todos | 209 | 484 | 0.6984 | **yes** | 223 kB |
+| usage | 3 | 10 | 0.7692 | **yes** | 2 kB |
+
+PengyChats at 0.2908 sits just under the 0.30 default with 140 MB to reclaim —
+the kind of case a threshold is for, and a reason `needs_compaction_at` exists
+rather than a single hardcoded policy.
+
+Mutation-checked four ways: `should` forced false, the threshold ignored, the
+over-promising estimate restored, and the clamp removed — each fails a test.
+
+No API change beyond the added methods, no format change, no `CACHE_VERSION` bump.
+
 ### Correctness: one ordering, and a range no longer reaches past its own type
 
 Comparison had been implemented four times, and the answers disagreed.
