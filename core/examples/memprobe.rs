@@ -75,6 +75,7 @@ fn main() {
     let mut regular: Vec<String> = Vec::new();
     let mut text: Vec<String> = Vec::new();
     let mut vector: Vec<(String, usize)> = Vec::new();
+    let mut readonly = false;
     // Accepts both `--flag=value` and `--flag value`.
     let mut i = 1;
     while i < args.len() {
@@ -101,6 +102,14 @@ fn main() {
                 });
                 vector.push((f.to_string(), d.parse().expect("DIM must be a number")));
             }
+            "--readonly" => readonly = true,
+            "--no-cache" => {
+                // Measure the replay path, not the cache path.
+                let p = std::path::Path::new(path);
+                let mut c = p.as_os_str().to_owned();
+                c.push(".cache");
+                let _ = std::fs::remove_file(c);
+            }
             other => {
                 eprintln!("unknown flag {other:?}");
                 std::process::exit(2);
@@ -114,9 +123,11 @@ fn main() {
         "process baseline: rss={} kB  hwm={} kB",
         base.rss, base.hwm
     );
-    println!("config: regular={regular:?} text={text:?} vector={vector:?}\n");
-
+    println!("config: regular={regular:?} text={text:?} vector={vector:?} readonly={readonly}\n");
     let mut b = Collection::builder(path);
+    if readonly {
+        b = b.readonly();
+    }
     if !regular.is_empty() {
         b = b.indexes(&regular.iter().map(String::as_str).collect::<Vec<_>>());
     }
