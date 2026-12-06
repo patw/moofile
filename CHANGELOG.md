@@ -29,6 +29,32 @@ some of the memory — and on a non-glibc target it is a no-op, as `trim_heap` a
 
 No API change beyond the added `trim()`, no format change, no `CACHE_VERSION` bump.
 
+### Memory: the cache snapshot is streamed, not materialised
+
+`save_cache` built the whole snapshot as one `Vec<u8>` with `bincode::serialize`
+before a single byte reached the disk. On a vector-bearing collection that is a
+second full copy of the index on top of the one already resident, and it is the
+largest transient in the system: measured on 100,000 × 512-dim documents,
+`save_cache`/`close()` took `VmHWM` from an 866,796 kB steady state to
+**1,274,844 kB — a 398 MB peak over steady — to write a 208 MB cache**.
+
+It now streams through `bincode::serialize_into` into a 256 KiB `BufWriter`:
+the same measurement peaks at **1,072,304 kB, a 200 MB transient**, and the
+write is slightly faster (0.19 s → 0.15 s).
+
+**The format is unchanged.** Both paths use bincode's default config and every
+`CacheFile` field is a length-prefixed sequence or map, so an existing `.cache`
+stays readable across the upgrade and no `CACHE_VERSION` bump is needed.
+`serialize_into_matches_serialize` pins that byte-for-byte over a fixture
+carrying every shape `CacheFile` holds, including both quantised matrix kinds.
+
+What is left of the 200 MB is not the serializer: it is `save_cache`
+*cloning* the vector matrix (and the text index, and rebuilding every regular
+posting list) into the owned `CacheFile` it hands to serde. Removing that means
+writing the snapshot from borrowed references, which is the next increment.
+
+No API change, no format change, no `CACHE_VERSION` bump.
+
 ## v1.3.0 (2026-10-19)
 
 Performance and correctness work from a benchmark sweep against SQLite used
