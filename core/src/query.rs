@@ -94,28 +94,26 @@ fn eval_field_condition(field_val: Option<&Bson>, condition: &Bson) -> bool {
         }
     }
     match condition {
-        c if !is_operator_doc(c) => field_val == Some(c),
+        c if !is_operator_doc(c) => values_equal(field_val, c),
         Bson::Document(ops) => {
             for (op, op_val) in ops {
                 match op.as_str() {
-                    "$eq" => { if field_val != Some(op_val) { return false; } }
-                    "$ne" => { if field_val == Some(op_val) { return false; } }
+                    "$eq" => { if !values_equal(field_val, op_val) { return false; } }
+                    "$ne" => { if values_equal(field_val, op_val) { return false; } }
                     "$gt" => { if !cmp_op(field_val, op_val, std::cmp::Ordering::Greater) { return false; } }
                     "$gte" => {
-                        if !cmp_op(field_val, op_val, std::cmp::Ordering::Greater)
-                            && field_val != Some(op_val) { return false; }
+                        if !cmp_op_inclusive(field_val, op_val, std::cmp::Ordering::Greater) { return false; }
                     }
                     "$lt" => { if !cmp_op(field_val, op_val, std::cmp::Ordering::Less) { return false; } }
                     "$lte" => {
-                        if !cmp_op(field_val, op_val, std::cmp::Ordering::Less)
-                            && field_val != Some(op_val) { return false; }
+                        if !cmp_op_inclusive(field_val, op_val, std::cmp::Ordering::Less) { return false; }
                     }
                     "$in" => match op_val {
-                        Bson::Array(arr) => { if !arr.contains(&field_val.unwrap_or(&Bson::Null)) { return false; } }
+                        Bson::Array(arr) => { if !arr.iter().any(|o| values_equal(field_val, o)) { return false; } }
                         _ => return false,
                     },
                     "$nin" => match op_val {
-                        Bson::Array(arr) => { if arr.contains(&field_val.unwrap_or(&Bson::Null)) { return false; } }
+                        Bson::Array(arr) => { if arr.iter().any(|o| values_equal(field_val, o)) { return false; } }
                         _ => return false,
                     },
                     "$exists" => {
@@ -234,17 +232,68 @@ fn cmp_op(a: Option<&Bson>, b: &Bson, target: std::cmp::Ordering) -> bool {
     }
 }
 
+/// `$gte`/`$lte`: the strict comparison **or** equality.
+///
+/// The equality half has to go through the same value comparison as `$eq`.
+/// Comparing structurally is what made `$gte: 1700000000.0` silently drop the
+/// one document stored as `Int32(1700000000)` — the boundary of a range query,
+/// which is the document a time window is most likely to be about.
+fn cmp_op_inclusive(a: Option<&Bson>, b: &Bson, strict: std::cmp::Ordering) -> bool {
+    cmp_op(a, b, strict) || values_equal(a, b)
+}
+
+fn is_number(v: &Bson) -> bool {
+    matches!(v, Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_))
+}
+
+/// Exact numeric comparison of two BSON values, or `None` when either is not a
+/// number.
+///
+/// This delegates to [`crate::index::Value`]'s ordering — the same total order
+/// the regular indexes are keyed by — so a filter and an index cannot drift
+/// apart again. They had: `$gt`/`$lt` went through `bson_cmp` and compared by
+/// value, while `$eq`/`$ne`/`$in` compared structurally, so on a field stored
+/// as `Int32` the query `{"ts": 1700000000.0}` matched nothing while
+/// `{"ts": {"$gt": 1699999999}}` matched every document.
+///
+/// Exactness matters: comparing an integer to a double by rounding the integer
+/// makes the relation non-transitive above 2^53, and the index keys are a
+/// `BTreeMap`, which a non-transitive order silently corrupts.
+pub(crate) fn numeric_cmp(a: &Bson, b: &Bson) -> Option<std::cmp::Ordering> {
+    let (va, vb) = (crate::index::bson_to_value(a)?, crate::index::bson_to_value(b)?);
+    if !crate::index::is_numeric_value(&va) || !crate::index::is_numeric_value(&vb) {
+        return None;
+    }
+    Some(va.cmp(&vb))
+}
+
+/// Does a filter operand match a stored field value?
+///
+/// Structural equality first — that is what it has always been, and it is what
+/// makes `{"a": null}` match a null field and two equal documents compare
+/// equal — then an exact numeric comparison, so a field stored as
+/// `Int32(1700000000)` is found by `{"ts": 1700000000.0}`.
+///
+/// A missing field matches nothing, as it always has: `cmp_op` already refuses
+/// every range operator for it, and `$eq` has never matched one.
+fn values_equal(field: Option<&Bson>, operand: &Bson) -> bool {
+    match field {
+        None => false,
+        Some(v) => {
+            v == operand
+                || numeric_cmp(v, operand).is_some_and(|o| o == std::cmp::Ordering::Equal)
+        }
+    }
+}
+
 fn bson_cmp(a: &Bson, b: &Bson) -> Option<std::cmp::Ordering> {
+    // Numbers compare by value whatever their width, and exactly. Delegated to
+    // `Value`'s ordering rather than handled here: the arms this replaced
+    // widened an `Int64` to `f64` before comparing, which is lossy above 2^53.
+    if is_number(a) && is_number(b) {
+        return numeric_cmp(a, b);
+    }
     match (a, b) {
-        (Bson::Int32(a), Bson::Int32(b)) => Some(a.cmp(b)),
-        (Bson::Int64(a), Bson::Int64(b)) => Some(a.cmp(b)),
-        (Bson::Double(a), Bson::Double(b)) => a.partial_cmp(b),
-        (Bson::Int32(a), Bson::Double(b)) => (*a as f64).partial_cmp(b),
-        (Bson::Double(a), Bson::Int32(b)) => a.partial_cmp(&(*b as f64)),
-        (Bson::Int64(a), Bson::Double(b)) => (*a as f64).partial_cmp(b),
-        (Bson::Double(a), Bson::Int64(b)) => a.partial_cmp(&(*b as f64)),
-        (Bson::Int32(a), Bson::Int64(b)) => (*a as i64).cmp(b).into(),
-        (Bson::Int64(a), Bson::Int32(b)) => a.cmp(&(*b as i64)).into(),
         (Bson::String(a), Bson::String(b)) => Some(a.cmp(b)),
         (Bson::Boolean(a), Bson::Boolean(b)) => Some(a.cmp(b)),
         // Range queries over timestamps are the common case for event logs.

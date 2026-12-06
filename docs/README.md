@@ -309,6 +309,24 @@ results = (
 {"status": {"$nin": ["expired", "archived"]}}
 ```
 
+> **Numbers compare by value, whatever their width.** `1700000000`, `1700000000.0`
+> and a 64-bit `1700000000` are the same number to *every* filter operator —
+> `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin` and the implicit
+> equality — in the index and in the full scan alike. The comparison is exact,
+> not rounded: an integer and a double are compared through their exact values,
+> so `2**53 + 1` and `float(2**53)` stay distinct. This is the same rule `sort()`
+> uses.
+>
+> Everything else compares **structurally**: `null` matches `null`, two equal
+> documents are equal, and a string never matches a number. A missing field
+> satisfies no comparison operator at all, `$eq` included.
+>
+> ```python
+> db.find({"ts": 1700000000.0})                    # matches a field stored as int
+> db.find({"ts": {"$gte": 1700000000.0}})          # the boundary document is included
+> db.find({"ts": {"$in": [1700000000, 1700000001.5]}})
+> ```
+
 #### Logical
 
 ```python

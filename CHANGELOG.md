@@ -2,6 +2,60 @@
 
 ## Unreleased
 
+### Behaviour change: numbers compare by value in filters, not just in sorts
+
+`$eq`, `$ne`, `$in`, `$nin` and the boundary of `$gte`/`$lte` compared BSON values
+**structurally**, while `$gt`/`$lt` compared them by value — and the regular
+indexes keyed `Value` by enum variant. Three consequences, every one of them
+silent:
+
+- `{"ts": 1700000000.0}` matched nothing in a field stored as `Int32(1700000000)`.
+- `{"ts": {"$gte": 1700000000.0}}` dropped the boundary document: 19,999 of
+  20,000 rows. The boundary is the document a time window is about.
+- The indexed and unindexed paths **disagreed**. The same `$gte` query returned
+  19,999 rows from a full scan and **0** from the index, because a pure range is
+  reported as an exact answer the caller never re-checks. Adding an index to a
+  field changed the answer to a query that was already wrong.
+
+Numbers now compare by value whatever their width, exactly, in every filter
+operator and in the index. That is what `sort()` already did ("numbers compare by
+value whatever their width", v1.3.0) and what `$gt`/`$lt` already did. It is what
+MongoDB does, and what the pure-Python backend has always done — its `==` is
+value-based, so v1.3.0's note that "the pure-Python fallback was changed to match"
+the Rust core did not hold for equality. The two backends disagreed in both
+directions; `tests-cross/test_validation_parity.py` now pins them together.
+
+**Exact, not rounded.** An integer and a double are compared through their exact
+values (`mantissa × 2^exponent`, read straight out of the IEEE-754 bits), so
+`Int64(2^53 + 1)` and `Double(2^53)` stay distinct. Rounding is not an option:
+compare an integer to a double by rounding the integer and the relation stops
+being transitive, and the regular indexes are `BTreeMap<Value, Postings>` — a
+non-transitive order corrupts that silently, with entries landing under the wrong
+key and no error anywhere. `numeric_order_is_a_total_order` checks reflexivity,
+antsymmetry and transitivity over a set chosen to include the values where
+rounding breaks, and it fails on the rounded version.
+
+`bson_cmp`'s numeric arms went through the same path, which also removes a
+precision loss: they widened an `Int64` to `f64` before comparing, lossy above
+2^53.
+
+**What this changes for a caller.** Any query that relied on one numeric type
+*not* matching a different numeric type now matches. Nothing in the docs promised
+that, `sort()` and `$gt`/`$lt` already contradicted it, and the pure-Python
+backend never had it — but it is a behaviour change, so it is written down.
+
+Non-numeric equality is untouched. Structural equality still governs it, so
+`{"a": null}` still matches a null field and two equal documents still compare
+equal; both are pinned by tests. Booleans are untouched too — note that the
+pure-Python backend treats `True` as `1` and the Rust core does not, which is a
+separate disagreement and is *not* addressed here.
+
+One related sharp edge fixed on the way: a range bound the index cannot key (a
+`Decimal128`, say) used to fall through to `Bound::Unbounded`, silently widening
+the range and returning rows the filter excludes — and a pure range is an
+`IndexResult::Exact`, trusted without verification. It now declines the index and
+falls back to the scan.
+
 ### Memory: bulk frees hand their arenas back to the OS
 
 `trim_heap()` existed but was called from exactly one place — the end of `open()`. Every
