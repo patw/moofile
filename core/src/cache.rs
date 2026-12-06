@@ -104,6 +104,40 @@ pub(crate) struct CacheFile {
     text_indexes: Vec<(String, TextIndex)>,
 }
 
+/// The same snapshot as [`CacheFile`] — same fields, same order, same types —
+/// but holding the two big pieces **by reference**.
+///
+/// bincode's output depends only on the data, not on whether a field is owned
+/// or borrowed: `&[T]` and `Vec<T>` both serialize as a length-prefixed
+/// sequence, and `&T` forwards straight to `T`'s `Serialize`. So this produces
+/// byte-identical output to the owned struct, which is what keeps an existing
+/// `.cache` readable. `cache_borrowed_and_owned_formats_agree` pins that over
+/// a fixture carrying every shape, both quantised matrix kinds included.
+///
+/// The reason is memory, not style. The owned struct has to be given data it
+/// owns, so `save_cache` had to *clone* the vector matrix and the text index
+/// to hand serde something to serialize — on 100k × 512-dim documents that
+/// clone was the whole remaining 200 MB transient of `save_cache`, on top of
+/// the index already resident. Borrowing removes it. The two small owned
+/// intermediates that remain (`rows`, and the `Postings` → `Vec<Row>`
+/// flattening in `regular`) are a fraction of a percent of that.
+#[derive(serde::Serialize)]
+struct CacheFileRef<'a> {
+    magic: [u8; 4],
+    version: u32,
+    data_file_length: u64,
+    data_file_mtime_ns: u64,
+    data_file_ino: u64,
+    total_records: u64,
+    regular_fields: &'a [String],
+    vector_fields: &'a [(String, usize)],
+    text_fields: &'a [String],
+    rows: &'a [Option<String>],
+    regular: Vec<(String, Vec<(Value, Vec<Row>)>)>,
+    vector_data: Vec<(String, Vec<Row>, &'a MatrixData, usize)>,
+    text_indexes: Vec<(String, &'a TextIndex)>,
+}
+
 /// Return the cache file path for a given data file path.
 fn cache_path(data_path: &Path) -> PathBuf {
     // mydata.bson → mydata.bson.cache
@@ -311,11 +345,11 @@ pub(crate) fn save_cache(
 
     let (data_len, data_mtime_ns, data_ino) = basis;
 
-    // Extract the field lists directly from the IndexManager (not derived
-    // from data) so configured-but-empty indexes are preserved.
-    let regular_fields = index_manager.regular_fields.clone();
-    let vector_fields = index_manager.vector_fields.clone();
-    let text_fields = index_manager.text_fields.clone();
+    // Field lists come straight from the IndexManager (not derived from data)
+    // so configured-but-empty indexes are preserved — borrowed, not cloned.
+    let regular_fields = &index_manager.regular_fields;
+    let vector_fields = &index_manager.vector_fields;
+    let text_fields = &index_manager.text_fields;
 
     // Flatten BTreeMaps into Vecs for bincode (slightly more compact).
     let rows = index_manager.row_ids();
@@ -337,19 +371,22 @@ pub(crate) fn save_cache(
         })
         .collect();
 
-    let vector_data: Vec<(String, Vec<Row>, MatrixData, usize)> = index_manager
+    // The matrix and the text index are handed to serde by reference. Cloning
+    // them here used to cost a full copy of each — 205 MB of the 200 MB
+    // transient measured on 100k × 512-dim documents.
+    let vector_data: Vec<(String, Vec<Row>, &MatrixData, usize)> = index_manager
         .vector_data
         .iter()
-        .map(|(field, m)| (field.clone(), m.rows.clone(), m.data.clone(), m.dim))
+        .map(|(field, m)| (field.clone(), m.rows.clone(), &m.data, m.dim))
         .collect();
 
-    let text_indexes: Vec<(String, TextIndex)> = index_manager
+    let text_indexes: Vec<(String, &TextIndex)> = index_manager
         .text_indexes
         .iter()
-        .map(|(field, ti)| (field.clone(), ti.clone()))
+        .map(|(field, ti)| (field.clone(), ti))
         .collect();
 
-    let cache = CacheFile {
+    let cache = CacheFileRef {
         magic: CACHE_MAGIC,
         version: CACHE_VERSION,
         data_file_length: data_len,
@@ -359,7 +396,7 @@ pub(crate) fn save_cache(
         regular_fields,
         vector_fields,
         text_fields,
-        rows,
+        rows: &rows,
         regular,
         vector_data,
         text_indexes,
@@ -368,15 +405,16 @@ pub(crate) fn save_cache(
     // Streamed into a bounded buffer, not materialised.  `bincode::serialize`
     // builds the whole snapshot as one `Vec<u8>` before a single byte reaches
     // the disk, which on a vector-bearing collection is a second full copy of
-    // the index on top of the one already resident: measured +409 MB of peak
-    // (VmHWM 892.6 -> 1301.4 MB) to write a 208 MB cache over 100k x 512-dim
-    // documents.  `serialize_into` hands each element to the writer as serde
-    // produces it, so the buffer stays at `CACHE_WRITE_BUFFER`.
+    // the index on top of the one already resident: measured +398 MB of peak
+    // (VmHWM 866,796 -> 1,274,844 kB) to write a 208 MB cache over 100k x
+    // 512-dim documents.  `serialize_into` hands each element to the writer as
+    // serde produces it, so the buffer stays at `CACHE_WRITE_BUFFER`.
     //
-    // Output is byte-identical to the old path — both use bincode's default
-    // config, and every field is a length-prefixed sequence or map — which is
-    // what keeps an existing `.cache` readable across the upgrade.  Pinned by
-    // `serialize_into_matches_serialize`.
+    // Output is byte-identical to the old owned-and-materialised path — both
+    // use bincode's default config, and every field is a length-prefixed
+    // sequence or map — which is what keeps an existing `.cache` readable
+    // across the upgrade.  Pinned by `serialize_into_matches_serialize` and
+    // `cache_borrowed_and_owned_formats_agree`.
     let f = fs::File::create(&tmp_path)
         .map_err(|e| crate::errors::io_err(&tmp_path, e))?;
     let mut w = BufWriter::with_capacity(CACHE_WRITE_BUFFER, f);
@@ -836,6 +874,87 @@ mod tests {
         assert_eq!(back.rows.len(), 3);
         assert_eq!(back.regular.len(), 1);
         assert_eq!(back.vector_data.len(), 3);
+        assert_eq!(back.text_indexes.len(), 1);
+    }
+
+    /// `CacheFileRef` is what `save_cache` now writes; `CacheFile` is what it
+    /// used to write and what the loader still reads. If the two ever drift —
+    /// a field reordered, added, or typed differently — a `.cache` written by
+    /// one would be misread by the other, and because a cache that fails to
+    /// validate is *silently ignored* that would surface as "the cache never
+    /// seems to work", never as an error.
+    #[test]
+    fn cache_borrowed_and_owned_formats_agree() {
+        let mut text = TextIndex::new();
+        text.add_document(0, "machine learning is fascinating");
+        text.add_document(1, "deep learning and neural networks");
+
+        let rows = vec![Some("aaa".to_string()), Some("bbb".to_string()), None];
+        let regular_fields = vec!["status".to_string()];
+        let vector_fields = vec![("f32".to_string(), 3usize)];
+        let text_fields = vec!["body".to_string()];
+        let regular = vec![(
+            "status".to_string(),
+            vec![
+                (Value::String("active".to_string()), vec![0u32, 2]),
+                (Value::I64(-1), vec![1]),
+            ],
+        )];
+        let matrix = MatrixData::F32(vec![1.0f32, 0.0, 0.0, 0.5, -0.5, 0.25]);
+        let vrows = vec![0u32, 1];
+
+        let owned = CacheFile {
+            magic: CACHE_MAGIC,
+            version: CACHE_VERSION,
+            data_file_length: 4096,
+            data_file_mtime_ns: 1,
+            data_file_ino: 2,
+            total_records: 3,
+            regular_fields: regular_fields.clone(),
+            vector_fields: vector_fields.clone(),
+            text_fields: text_fields.clone(),
+            rows: rows.clone(),
+            regular: regular.clone(),
+            vector_data: vec![("f32".to_string(), vrows.clone(), matrix.clone(), 3)],
+            text_indexes: vec![("body".to_string(), text.clone())],
+        };
+
+        let borrowed = CacheFileRef {
+            magic: CACHE_MAGIC,
+            version: CACHE_VERSION,
+            data_file_length: 4096,
+            data_file_mtime_ns: 1,
+            data_file_ino: 2,
+            total_records: 3,
+            regular_fields: &regular_fields,
+            vector_fields: &vector_fields,
+            text_fields: &text_fields,
+            rows: &rows,
+            regular: regular.clone(),
+            vector_data: vec![("f32".to_string(), vrows.clone(), &matrix, 3)],
+            text_indexes: vec![("body".to_string(), &text)],
+        };
+
+        let a = bincode::serialize(&owned).unwrap();
+        let mut b = Vec::new();
+        {
+            use std::io::{BufWriter, Write};
+            let mut w = BufWriter::with_capacity(CACHE_WRITE_BUFFER, &mut b);
+            bincode::serialize_into(&mut w, &borrowed).unwrap();
+            w.flush().unwrap();
+        }
+
+        assert!(a.len() > 100, "fixture too small: {} bytes", a.len());
+        assert_eq!(
+            b, a,
+            "the borrowed snapshot differs from the owned one — a .cache written \
+             by one would be misread by the other"
+        );
+
+        // And the loader still reads what the new path writes.
+        let back: CacheFile = bincode::deserialize(&b).unwrap();
+        assert_eq!(back.rows.len(), 3);
+        assert_eq!(back.vector_data.len(), 1);
         assert_eq!(back.text_indexes.len(), 1);
     }
 }

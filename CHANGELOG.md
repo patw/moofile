@@ -55,6 +55,47 @@ writing the snapshot from borrowed references, which is the next increment.
 
 No API change, no format change, no `CACHE_VERSION` bump.
 
+### Memory: the cache snapshot is written from borrowed references
+
+The owned `CacheFile` had to be given data it owns, so `save_cache` cloned the
+vector matrix and the text index to hand serde something to serialize. That
+clone was the whole remaining transient. A `CacheFileRef` mirrors the struct
+field for field and in the same order but holds the matrix and the text index
+by reference; bincode's output depends only on the data, so the bytes do not
+change.
+
+All three steps measured together, 100,000 × 512-dim documents, `VmHWM` during
+`save_cache`/`close()` against an 866.7 MB steady state:
+
+| | transient over steady | `save_cache` |
+|---|---:|---:|
+| owned struct + `bincode::serialize` | 408,048 kB | 0.19 s |
+| + streamed `serialize_into` | 205,360 kB | 0.15 s |
+| + borrowed `CacheFileRef` | **4,436 kB** | **0.09 s** |
+
+A 92× smaller transient, and the write is twice as fast. The cache file itself
+is unchanged at 208,500,166 bytes.
+
+**Verified byte-identical end to end, not just in a fixture:** a cache written
+by the pre-change code and one written by the new code, same collection, same
+machine, are the same 208,500,166 bytes with the same SHA-256
+(`31071a149f36ccd9…`). Existing `.cache` files stay readable; no
+`CACHE_VERSION` bump, no forced rebuild on upgrade.
+
+Two tests pin it: `serialize_into_matches_serialize` (streamed == materialised,
+over a fixture carrying every `CacheFile` shape and both quantised matrix kinds)
+and `cache_borrowed_and_owned_formats_agree` (borrowed == owned). The second
+matters more than it looks — a cache that fails validation is *silently ignored*
+and falls back to a full rebuild, so a format drift would show up as "the cache
+never seems to work" and never as an error.
+
+Still owned, and now the only intermediates left: `row_ids()` (one `String` per
+document) and the `Postings` → `Vec<Row>` flattening in `regular`, which
+allocates one `Vec` per distinct indexed value. Both are a fraction of a percent
+of what the clone was.
+
+No API change, no format change, no `CACHE_VERSION` bump.
+
 ## v1.3.0 (2026-10-19)
 
 Performance and correctness work from a benchmark sweep against SQLite used
