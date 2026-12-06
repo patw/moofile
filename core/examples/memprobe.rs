@@ -51,6 +51,34 @@ fn vm() -> Vm {
     v
 }
 
+
+/// Resident-byte breakdown via /proc/self/smaps_rollup: how much of the process
+/// is anonymous (heap — indexes, decoded documents, and the document payload as
+/// held today in malloc'd `RawDocumentBuf`s) versus file-backed (what a mmap of
+/// the data file would actually land on).
+///
+/// The value carries its unit ("2200 kB"), so the first whitespace token is the
+/// number: parsing the whole value fails, and a silent 0 makes this look like
+/// it works while measuring nothing.
+fn smaps(label: &str) {
+    let Ok(t) = std::fs::read_to_string("/proc/self/smaps_rollup") else {
+        return;
+    };
+    let mut out = Vec::new();
+    for k in ["Rss", "Pss", "Pss_Anon", "Pss_File"] {
+        for l in t.lines() {
+            if let Some((kk, v)) = l.split_once(':') {
+                if kk == k {
+                    if let Some(n) = v.split_whitespace().next() {
+                        out.push(format!("{k}={n} kB"));
+                    }
+                }
+            }
+        }
+    }
+    println!("{label:<12} {}", out.join("  "));
+}
+
 fn report(label: &str, base_steady: u64, before: Vm, after: Vm, elapsed: Option<f64>) {
     let peak = after.hwm.max(before.hwm);
     let mut s = format!(
@@ -144,6 +172,7 @@ fn main() {
     let after_open = vm();
     let steady = after_open.rss;
     report("open", steady, base, after_open, Some(open));
+    smaps("open breakdown");
     println!(
         "  documents={}",
         db.count(bson::doc! {}).expect("count")
