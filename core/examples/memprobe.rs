@@ -51,6 +51,34 @@ fn vm() -> Vm {
     v
 }
 
+
+/// Resident-byte breakdown via /proc/self/smaps_rollup: how much of the process
+/// is anonymous (heap — indexes, decoded documents, and the document payload as
+/// held today in malloc'd `RawDocumentBuf`s) versus file-backed (what a mmap of
+/// the data file would actually land on).
+///
+/// The value carries its unit ("2200 kB"), so the first whitespace token is the
+/// number: parsing the whole value fails, and a silent 0 makes this look like
+/// it works while measuring nothing.
+fn smaps(label: &str) {
+    let Ok(t) = std::fs::read_to_string("/proc/self/smaps_rollup") else {
+        return;
+    };
+    let mut out = Vec::new();
+    for k in ["Rss", "Pss", "Pss_Anon", "Pss_File"] {
+        for l in t.lines() {
+            if let Some((kk, v)) = l.split_once(':') {
+                if kk == k {
+                    if let Some(n) = v.split_whitespace().next() {
+                        out.push(format!("{k}={n} kB"));
+                    }
+                }
+            }
+        }
+    }
+    println!("{label:<12} {}", out.join("  "));
+}
+
 fn report(label: &str, base_steady: u64, before: Vm, after: Vm, elapsed: Option<f64>) {
     let peak = after.hwm.max(before.hwm);
     let mut s = format!(
@@ -75,6 +103,7 @@ fn main() {
     let mut regular: Vec<String> = Vec::new();
     let mut text: Vec<String> = Vec::new();
     let mut vector: Vec<(String, usize)> = Vec::new();
+    let mut readonly = false;
     // Accepts both `--flag=value` and `--flag value`.
     let mut i = 1;
     while i < args.len() {
@@ -101,6 +130,14 @@ fn main() {
                 });
                 vector.push((f.to_string(), d.parse().expect("DIM must be a number")));
             }
+            "--readonly" => readonly = true,
+            "--no-cache" => {
+                // Measure the replay path, not the cache path.
+                let p = std::path::Path::new(path);
+                let mut c = p.as_os_str().to_owned();
+                c.push(".cache");
+                let _ = std::fs::remove_file(c);
+            }
             other => {
                 eprintln!("unknown flag {other:?}");
                 std::process::exit(2);
@@ -114,9 +151,11 @@ fn main() {
         "process baseline: rss={} kB  hwm={} kB",
         base.rss, base.hwm
     );
-    println!("config: regular={regular:?} text={text:?} vector={vector:?}\n");
-
+    println!("config: regular={regular:?} text={text:?} vector={vector:?} readonly={readonly}\n");
     let mut b = Collection::builder(path);
+    if readonly {
+        b = b.readonly();
+    }
     if !regular.is_empty() {
         b = b.indexes(&regular.iter().map(String::as_str).collect::<Vec<_>>());
     }
@@ -133,6 +172,7 @@ fn main() {
     let after_open = vm();
     let steady = after_open.rss;
     report("open", steady, base, after_open, Some(open));
+    smaps("open breakdown");
     println!(
         "  documents={}",
         db.count(bson::doc! {}).expect("count")

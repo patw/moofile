@@ -311,7 +311,7 @@ struct CollectionInner {
     /// Auto-embed configuration: source_field → config
     auto_embeds: BTreeMap<String, AutoEmbedConfig>,
     /// Resolved embedding engines, keyed on the configured model id.
-    embedding_engines: BTreeMap<(String, usize), EmbeddingEngine>,
+    embedding_engines: BTreeMap<(String, usize), Arc<EmbeddingEngine>>,
     /// Vector fields whose stored width disagrees with the configured width,
     /// detected at open.  Searching them is refused rather than silently
     /// ranking against whichever subset happens to match — see
@@ -567,8 +567,13 @@ impl Collection {
             };
 
         // --- Load embedding engines ---
+        // Shared process-wide: two collections configured with the same
+        // (model, max_length) hand out the SAME session, because each one used
+        // to build its own (+123 MB measured for the duplicate). The cache holds
+        // Weak, so dropping the last collection still frees the model.
         let auto_embeds_map: BTreeMap<String, AutoEmbedConfig> = auto_embeds.into_iter().collect();
-        let mut embedding_engines: BTreeMap<(String, usize), EmbeddingEngine> = BTreeMap::new();
+        let mut embedding_engines: BTreeMap<(String, usize), Arc<EmbeddingEngine>> =
+            BTreeMap::new();
 
         for (source_field, config) in &auto_embeds_map {
             // Engines are keyed on (model, max_length): the tokenizer cap is
@@ -576,7 +581,8 @@ impl Collection {
             // want different caps each get their own session.
             let key = engine_key(&config.model, config.max_length);
             if !embedding_engines.contains_key(&key) {
-                let engine = EmbeddingEngine::load(&config.model, config.max_length, &model_cache_dir)?;
+                let engine =
+                    EmbeddingEngine::shared(&config.model, config.max_length, &model_cache_dir)?;
                 embedding_engines.insert(key.clone(), engine);
             }
 

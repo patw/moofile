@@ -18,11 +18,15 @@
 /// needs no `cfg` attributes: only [`EmbeddingEngine`] changes shape, becoming
 /// a stub whose constructor returns [`MooFileError::EmbedDisabled`].
 
+#[cfg(feature = "embed")]
+use std::collections::BTreeMap;
+
 use std::path::Path;
 #[cfg(feature = "embed")]
 use std::path::PathBuf;
+use std::sync::Arc;
 #[cfg(feature = "embed")]
-use std::sync::{Arc, Mutex};
+use std::sync::{Mutex, OnceLock, Weak};
 
 #[cfg(feature = "embed")]
 use v4nano_embed::V4Nano;
@@ -231,6 +235,60 @@ pub struct EmbeddingEngine {
     dims: usize,
 }
 
+/// Process-wide cache of embedding engines, keyed `(model, max_length)`.
+///
+/// Every `Collection` used to load its own ONNX session at open, so a process
+/// holding two autoembed collections held the model twice: measured 2026-12-06,
+/// opening a second collection with the same configuration cost **+123 MB**
+/// (159,532 kB -> 286,544 kB RSS) for a session that was already resident.
+/// `EmbeddingEngine` is itself an `Arc<Mutex<V4Nano>>`, so the session was
+/// already shareable — only the *cache* was missing.
+///
+/// **The entries are `Weak`.** An engine lives as long as at least one
+/// `Collection` holds it, and dropping the last one still frees the model —
+/// which is what happens today, so sharing changes nothing about lifetime. A
+/// strong cache would have been simpler and would have made the model immortal,
+/// which is the opposite of what a memory-conscious embedded store wants.
+///
+/// The lock is held across the load. Loading takes ~0.23 s, and two threads
+/// racing on a cold cache would otherwise each pay it and each keep a session;
+/// serialising the first open is cheaper than duplicating the model. Nothing
+/// calls back into the cache while it is held.
+#[cfg(feature = "embed")]
+static ENGINE_CACHE: OnceLock<Mutex<BTreeMap<(String, usize), Weak<EmbeddingEngine>>>> =
+    OnceLock::new();
+
+#[cfg(feature = "embed")]
+fn engine_cache() -> &'static Mutex<BTreeMap<(String, usize), Weak<EmbeddingEngine>>> {
+    ENGINE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Look `key` up in `cache`; on a miss — or a dead entry — call `load`, insert
+/// the result, and hand back a strong reference.
+///
+/// A `Weak` whose pointee has been dropped is replaced rather than reused: the
+/// entry is stale, and handing it back would hand back a failed upgrade.
+///
+/// This is the whole cache mechanism, over a caller-supplied map, so the
+/// hit/miss/expiry logic is testable without an ONNX model — which matters,
+/// because the alternative is a test that pulls 412 MB down to check a map.
+#[cfg(feature = "embed")]
+fn lookup_or_load<V, E>(
+    cache: &mut BTreeMap<(String, usize), Weak<V>>,
+    key: (String, usize),
+    load: impl FnOnce() -> Result<Arc<V>, E>,
+) -> Result<Arc<V>, E>
+where
+    V: Send + Sync + 'static,
+{
+    if let Some(strong) = cache.get(&key).and_then(Weak::upgrade) {
+        return Ok(strong);
+    }
+    let made = load()?;
+    cache.insert(key, Arc::downgrade(&made));
+    Ok(made)
+}
+
 /// Stub used when the `embed` feature is off.
 ///
 /// Keeping the type (rather than removing it) is what lets the rest of the
@@ -256,6 +314,15 @@ impl EmbeddingEngine {
         Err(MooFileError::EmbedDisabled)
     }
 
+    /// Always fails — this build has no embedding engine compiled in.
+    pub fn shared(
+        _model: &str,
+        _max_length: usize,
+        _cache_dir: &Path,
+    ) -> Result<Arc<Self>, MooFileError> {
+        Err(MooFileError::EmbedDisabled)
+    }
+
     /// Unreachable: no value of this type can exist without the feature.
     pub fn embed(&self, _text: &str) -> Result<Vec<f32>, MooFileError> {
         match self._never {}
@@ -274,6 +341,23 @@ impl EmbeddingEngine {
 
 #[cfg(feature = "embed")]
 impl EmbeddingEngine {
+    /// The process-wide shared engine for this `(model, max_length)`.
+    ///
+    /// Identical to [`load`](Self::load) except that a second call for the same
+    /// key returns the engine the first one made instead of building another —
+    /// see [`ENGINE_CACHE`] for why, and for the measured cost of not doing it.
+    pub fn shared(
+        model: &str,
+        max_length: usize,
+        cache_dir: &Path,
+    ) -> Result<Arc<Self>, MooFileError> {
+        let key = (model.to_string(), max_length);
+        let mut cache = engine_cache()
+            .lock()
+            .map_err(|e| MooFileError::EmbeddingError(format!("engine cache poisoned: {e}")))?;
+        lookup_or_load(&mut cache, key, || Self::load(model, max_length, cache_dir).map(Arc::new))
+    }
+    ///
     /// Load the embedding model, downloading it into `cache_dir` on first use.
     ///
     /// `cache_dir` is where the ONNX weights and tokenizer are cached; the
@@ -701,5 +785,170 @@ mod batch_tests {
         let batches = plan_batches(&t, &cfg(32, 1));
         assert_eq!(batches.len(), 3);
         assert!(batches.iter().all(|b| b.len() == 1));
+    }
+}
+
+#[cfg(all(test, feature = "embed"))]
+mod cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A stand-in for `EmbeddingEngine`: the same shape (an `Arc`-able value
+    /// behind a `Weak` cache entry) with no ONNX session, so the cache logic is
+    /// tested without downloading 412 MB.
+    #[derive(Debug)]
+    struct Fake(usize);
+
+    /// Each test counts its own loads. A shared global would make these
+    /// assertions flaky, because cargo test runs tests in parallel.
+    struct Counter(AtomicUsize);
+
+    impl Counter {
+        /// A loader that records how many times it was called and returns a
+        /// distinguishable engine each time.
+        fn loader<'a>(
+            &'a self,
+        ) -> impl FnOnce() -> Result<Arc<Fake>, std::convert::Infallible> + 'a {
+            move || {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(Fake(n)))
+            }
+        }
+        fn loads(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn a_second_call_for_the_same_key_reuses_the_engine() {
+        let mut cache = BTreeMap::new();
+        let key = ("voyage-4-nano".to_string(), 1024usize);
+        let c = Counter(AtomicUsize::new(0));
+
+        let a = lookup_or_load(&mut cache, key.clone(), c.loader()).unwrap();
+        let b = lookup_or_load(&mut cache, key.clone(), c.loader()).unwrap();
+
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "the same key must hand back the same engine"
+        );
+        assert_eq!(c.loads(), 1, "the model must load once");
+    }
+
+    #[test]
+    fn a_different_key_is_a_different_engine() {
+        let mut cache = BTreeMap::new();
+        let c = Counter(AtomicUsize::new(0));
+        let a = lookup_or_load(&mut cache, ("m".to_string(), 1024usize), c.loader()).unwrap();
+        let b = lookup_or_load(&mut cache, ("m".to_string(), 512usize), c.loader()).unwrap();
+        assert!(
+            !Arc::ptr_eq(&a, &b),
+            "max_length is part of the key: two caps are two sessions"
+        );
+        assert_eq!(c.loads(), 2);
+    }
+
+    /// The property that keeps this from being a leak: when every collection
+    /// holding an engine is dropped, the cache entry dies with it and the next
+    /// open loads fresh. A strong cache would have kept the model resident for
+    /// the life of the process.
+    #[test]
+    fn dropping_the_last_holder_frees_the_engine() {
+        let mut cache = BTreeMap::new();
+        let key = ("m".to_string(), 1024usize);
+        let c = Counter(AtomicUsize::new(0));
+
+        let a = lookup_or_load(&mut cache, key.clone(), c.loader()).unwrap();
+        let first_id = a.0;
+        assert_eq!(c.loads(), 1);
+        assert!(
+            cache.get(&key).unwrap().upgrade().is_some(),
+            "alive while held"
+        );
+
+        drop(a);
+        assert!(
+            cache.get(&key).unwrap().upgrade().is_none(),
+            "the entry must be dead once the last strong reference goes"
+        );
+
+        // A stale entry is replaced, not handed back as a failed upgrade.
+        let before = c.loads();
+        let fresh = lookup_or_load(&mut cache, key.clone(), c.loader()).unwrap();
+        assert_eq!(c.loads(), before + 1, "a dead entry must reload");
+        assert!(
+            fresh.0 > first_id,
+            "and it must be a new engine, not the old one"
+        );
+    }
+
+    /// The wiring, not just the mechanism: `shared()` must build its key from
+    /// BOTH the model and the max_length, and must hand back the same engine for
+    /// a repeated call. The tests above call `lookup_or_load` directly and so
+    /// cannot see a wrong key inside `shared()` — mutation-checking by dropping
+    /// `max_length` from the key there left all four of them passing.
+    ///
+    /// This one loads a real model (~0.23 s, from the local cache) and skips
+    /// cleanly when the model is not present, so a checkout without the 412 MB
+    /// export still passes.
+    #[test]
+    fn shared_keys_on_model_and_max_length() {
+        let dir = dirs::cache_dir()
+            .map(|c| c.join("moofile").join("models"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/moofile-models"));
+        let first = match EmbeddingEngine::shared("voyage-4-nano", 1024, &dir) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("skipping: no embedding model available ({e})");
+                return;
+            }
+        };
+        let again = EmbeddingEngine::shared("voyage-4-nano", 1024, &dir)
+            .expect("second shared() must succeed");
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "the same (model, max_length) must hand back the same engine"
+        );
+
+        let other_cap = EmbeddingEngine::shared("voyage-4-nano", 512, &dir)
+            .expect("a different max_length is a different session");
+        assert!(
+            !Arc::ptr_eq(&first, &other_cap),
+            "max_length is part of the key: 1024 and 512 must not share a session"
+        );
+    }
+
+    /// Concurrent opens must not each build a session. The lock is held across
+    /// the load, so N threads racing on a cold cache produce exactly one load
+    /// and every thread gets the same engine.
+    #[test]
+    fn concurrent_opens_load_once() {
+        let cache = Arc::new(Mutex::new(BTreeMap::new()));
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            let counter = Arc::clone(&counter);
+            handles.push(std::thread::spawn(move || {
+                let mut c = cache.lock().unwrap();
+                let load = || {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    Ok::<Arc<Fake>, std::convert::Infallible>(Arc::new(Fake(n)))
+                };
+                lookup_or_load(&mut c, ("m".to_string(), 1024usize), load).unwrap()
+            }));
+        }
+        let engines: Vec<Arc<Fake>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "8 threads racing on a cold cache must load the model once"
+        );
+        for e in &engines[1..] {
+            assert!(
+                Arc::ptr_eq(&engines[0], e),
+                "every thread must get the same engine"
+            );
+        }
     }
 }
