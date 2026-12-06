@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+### Memory: the embedding engine is shared across collections, not loaded per collection
+
+`embedding_engines` was a field on `CollectionInner`, built at `open` and keyed
+`(model, max_length)` — so every collection loaded its **own** ONNX session, and there
+was no process-wide cache (the only `OnceLock` in the crate was a tokenizer regex).
+A process holding two autoembed collections held the model twice.
+
+`EmbeddingEngine` is already an `Arc<Mutex<V4Nano>>`, so the session was shareable all
+along; only the cache was missing. `EmbeddingEngine::shared()` now consults a
+process-wide map, and `open` uses it.
+
+**The cache holds `Weak`.** An engine lives as long as at least one collection holds it,
+and dropping the last one still frees the model — which is what already happened, so
+sharing changes nothing about lifetime. A strong cache would have been simpler and would
+have made the model immortal, which is the opposite of what an embedded store wants.
+
+The lock is held across the load: loading takes ~0.23 s, and two threads racing on a
+cold cache would otherwise each pay it and each keep a session.
+
+**Measured, on a copy of BotTalk's live collection** (43.7 MB, 2,712 docs, its
+`AUTO_EMBED_CONFIG` replicated: two sources, 512-dim int8, `max_length` 1024). The cost
+of a *second handle on the same collection*, decomposed:
+
+| | 2nd handle, total | of which index | of which session |
+|---|---:|---:|---:|
+| per-collection load (before) | +121,836 kB | +79,816 kB | **+42,020 kB** |
+| shared cache (after) | +79,768 kB | +79,820 kB | **+0 kB** |
+
+The ~80 MB index portion is **not** waste and is not removed: a second `Collection`
+genuinely needs its own `IndexManager`. What the cache removes is the duplicated session.
+
+And dropping every collection still returns the process to ~32 MB, with or without the
+cache — confirming the weak semantics.
+
+No API change (`shared()` is additive), no format change, no `CACHE_VERSION` bump.
+
 ### Memory: bulk frees hand their arenas back to the OS
 
 `trim_heap()` existed but was called from exactly one place — the end of `open()`. Every
