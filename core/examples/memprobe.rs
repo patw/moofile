@@ -130,6 +130,33 @@ fn main() {
                 });
                 vector.push((f.to_string(), d.parse().expect("DIM must be a number")));
             }
+            "--sweep" => {
+                // Retention shape: delete everything older than the midpoint,
+                // then compact — the workload a long-lived store actually runs.
+                let db_probe = Collection::builder(path).open().unwrap();
+                let n = db_probe.count(bson::doc! {}).unwrap();
+                let cut = 1_700_000_000i64 + (n as i64) / 2;
+                let t = std::time::Instant::now();
+                let deleted = db_probe
+                    .delete_many(bson::doc! { "ts": { "$lt": cut } })
+                    .unwrap();
+                let del = t.elapsed().as_secs_f64();
+                let before = vm().rss;
+                let t = std::time::Instant::now();
+                db_probe.compact().unwrap();
+                let comp = t.elapsed().as_secs_f64();
+                let after = vm().rss;
+                let st = db_probe.stats().unwrap();
+                println!(
+                    "SWEEP deleted={deleted} of {n} in {del:.3}s | compact {comp:.3}s | \
+                     dead_ratio {:.4} | rss {} -> {} kB",
+                    st.dead_ratio,
+                    before,
+                    after
+                );
+                db_probe.close().unwrap();
+                std::process::exit(0);
+            }
             "--readonly" => readonly = true,
             "--no-cache" => {
                 // Measure the replay path, not the cache path.
