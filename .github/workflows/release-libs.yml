@@ -45,7 +45,15 @@ jobs:
             target: linux-aarch64
             rust-target: aarch64-unknown-linux-gnu
             lib: libmoofile.so
-          - os: macos-14          # Apple Silicon runner
+          # `macos-latest`, not `macos-14`. The pinned label started resolving to
+          # `macos-14-arm64-us-default`, a larger-runner configuration this account
+          # is not entitled to, and the job died in 1s with "The configuration
+          # 'macos-14-arm64-us-default' is not supported" — which cancelled every
+          # downstream job (java, nuget, npm, publish) with it. v1.4.0 shipped
+          # Python and three of four native targets that way. `macos-latest` is
+          # Apple Silicon and is what build-wheels.yml already uses successfully:
+          # its `macos-arm64` wheel job built in 2m14s on the same tag.
+          - os: macos-latest
             target: macos-aarch64
             rust-target: aarch64-apple-darwin
             lib: libmoofile.dylib
