@@ -1,5 +1,64 @@
 # Changelog
 
+## v1.4.1 (2026-12-07)
+
+Dependency audit. All 225 locked crates were checked against the GitHub
+Advisory Database with correct cargo-semver range matching and ecosystem
+filtering. **Seven** advisories matched a locked version; **five** were in
+reach and are fixed here.
+
+### Fixed
+
+**rustls 0.23.42 → 0.23.48** (and `rustls-webpki` 0.103.13 → 0.103.17),
+clearing four advisories:
+
+* `GHSA-c8m5-c952-6cm4` — Session `Debug` formatting exposed TLS master
+  secrets and resumption PSKs
+* `GHSA-2mjx-qc3c-rqvc` — TLS 1.3 handshake messages incorrectly accepted
+  across encryption level boundaries
+* `GHSA-w44r-93j7-qv28` — an unauthenticated `ServerHello` poisoned the
+  per-name key-exchange record
+* `GHSA-h2v8-394m-p7vv` — Brotli certificate decompression could allocate an
+  attacker-controlled amount of memory
+
+**cookie 0.18.2 → 0.18.3**, clearing `GHSA-8wcq-xq25-7fhm` — private cookie
+nonces could repeat in processes that fork.
+
+`indoc` 2.0.7 → 2.0.8 came along as a compatible transitive.
+
+**Why this matters more than a lockfile bump suggests:** the release workflow
+builds every wheel and native archive with maturin from this repository, so
+these versions are what the published artifacts link. The 1.4.0 wheels were
+built against rustls 0.23.42; upgrading `Cargo.lock` alone would not have
+reached anyone who installs a wheel.
+
+The TLS path is reached only through `hf-hub`/`ureq` and ONNX Runtime's
+`tls-rustls`, i.e. the model download — which the `embed` feature gates. A
+`--no-default-features` build never touches it. `cookie` arrives via
+`ureq → cookie_store`.
+
+### Audited, and deliberately not changed
+
+**pyo3 0.24.2 → 0.29.0** would clear the last two
+(`GHSA-36hh-v3qg-5jq4`, an out-of-bounds read in `nth`/`nth_back` on
+`BoundListIterator`/`BoundTupleIterator`; `GHSA-chgr-c6px-7xpp`, a missing
+`Sync` bound on `PyCFunction::new_closure`). **Neither is reachable in
+moofile's binding**, which was checked rather than assumed:
+
+* the binding constructs `PyList`s (`PyList::new`, `&Bound<PyList>`) and
+  never iterates one, so `nth`/`nth_back` are never called on a bound list or
+  tuple iterator;
+* `new_closure` does not appear anywhere in `bindings/python/src`.
+
+The upgrade is also not a version bump: tried locally, **pyo3 0.29 produced 27
+compile errors** in the binding (`PyObject` unresolvable under the new
+prelude, `GILOnceCell` now private, `downcast` moved on `Bound<'py, T>`, plus
+10 ambiguity errors). That is a migration, and it does not belong in a bugfix
+release chasing advisories the code cannot reach. Recorded here so the next
+person does not re-do the experiment.
+
+**No behavioural change, no API change, no format change.**
+
 ## v1.4.0 (2026-12-06)
 
 ### Upgrading: behaviour changes
