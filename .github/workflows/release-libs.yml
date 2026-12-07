@@ -273,11 +273,23 @@ jobs:
           # for an existing tag. npm versions are immutable, so treat an
           # already-published matching version as a successful no-op.
           VERSION=$(node -p "require('./package.json').version")
-          if npm view "moofile@$VERSION" version \
-              --registry=https://registry.npmjs.org >/dev/null 2>&1; then
-            echo "npm package version already published; skipping."
-            exit 0
-          fi
+          # Read the version LIST, not `npm view moofile@VERSION`: for a version
+          # that does not exist yet, npm exits non-zero AND prints nothing
+          # useful, which made the guard indistinguishable from "this version is
+          # published" -- and for a package npm cannot see at all (an expired or
+          # mis-scoped token returns 404, not 403) it is indistinguishable from
+          # "the package does not exist". Both read as "nothing to do" or as a
+          # hard failure at the wrong moment. The list is authoritative either
+          # way, so this distinguishes the cases instead of guessing.
+          PUBLISHED=$(npm view "moofile" versions --json \
+              --registry=https://registry.npmjs.org 2>/dev/null \
+              | tr -d '[]\n "' || true)
+          case ",$PUBLISHED," in
+            *",${VERSION},"*)
+              echo "npm package version already published; skipping."
+              exit 0
+              ;;
+          esac
           npm publish --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
