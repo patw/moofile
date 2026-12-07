@@ -26,6 +26,11 @@ pub enum MooFileError {
     #[error("invalid filter: {0}")]
     InvalidFilter(String),
 
+    /// An update operator cannot be applied as given (e.g. `$push` on a
+    /// field that exists and is not an array).
+    #[error("invalid update: {0}")]
+    InvalidUpdate(String),
+
     /// Attempted a write on a read-only collection.
     #[error("collection is open in read-only mode")]
     ReadOnly,

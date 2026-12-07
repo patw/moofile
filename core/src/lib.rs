@@ -826,12 +826,36 @@ impl Collection {
     // Update
     // ------------------------------------------------------------------
 
+    /// Update the first document matching `where_clause` with the classic
+    /// `set`/`unset`/`inc` operators. Kept as the four-argument form every
+    /// binding (the C ABI above all) already calls; the full operator set
+    /// and upsert live in [`Collection::update_one_spec`].
     pub fn update_one(
         &self,
         where_clause: Document,
         set: Option<Document>,
         unset: Option<Vec<String>>,
         inc: Option<Document>,
+    ) -> Result<bool, MooFileError> {
+        let spec = UpdateSpec {
+            set: set.as_ref(),
+            unset: unset.as_ref(),
+            inc: inc.as_ref(),
+            ..Default::default()
+        };
+        self.update_one_spec(where_clause, &spec)
+    }
+
+    /// Update the first document matching `where_clause`, applying every
+    /// operation in `spec`. With `spec.upsert`, a filter that matches
+    /// nothing inserts a document seeded from the filter's equality
+    /// conditions plus the update operations — one atomic call under a
+    /// single lock hold instead of the find-then-insert-else-update pattern
+    /// callers otherwise write (and race).
+    pub fn update_one_spec(
+        &self,
+        where_clause: Document,
+        spec: &UpdateSpec<'_>,
     ) -> Result<bool, MooFileError> {
         let mut inner = self.inner.write().expect("lock poisoned");
         inner.require_write()?;
@@ -840,11 +864,23 @@ impl Collection {
         if inner.batch.is_some() {
             let docs = batch_get_matching(&inner, &where_clause);
             if docs.is_empty() {
-                return Err(MooFileError::DocumentNotFound);
+                if !spec.upsert {
+                    return Err(MooFileError::DocumentNotFound);
+                }
+                let new_doc = seed_and_apply(&where_clause, spec)?;
+                let new_id = new_doc.get_str("_id").expect("seed sets _id").to_string();
+                let new_doc = inner.apply_auto_embed(new_doc)?;
+                let batch = inner.batch.as_mut().unwrap();
+                storage::validate_doc(&new_doc)?;
+                batch.records.push((RECORD_LIVE, new_doc.clone()));
+                batch.index_ops.push(BatchIndexOp::Add(new_doc.clone()));
+                batch.overlay.insert(new_id, Some(new_doc));
+                batch.count += 1;
+                return Ok(true);
             }
             let old_doc = docs[0].clone();
             let old_id = old_doc.get_str("_id").unwrap().to_string();
-            let mut new_doc = apply_update(&old_doc, set.as_ref(), unset.as_ref(), inc.as_ref());
+            let mut new_doc = apply_update(&old_doc, spec)?;
             new_doc = inner.apply_auto_embed(new_doc)?;
             let batch = inner.batch.as_mut().unwrap();
             storage::validate_doc(&new_doc)?;
@@ -863,30 +899,59 @@ impl Collection {
             let docs_arc = inner.index_manager.get_matching_first(&where_clause, 1);
             let docs: Vec<Document> = docs_arc.iter().filter_map(|d| d.to_document().ok()).collect();
             if docs.is_empty() {
-                return Err(MooFileError::DocumentNotFound);
+                if !spec.upsert {
+                    return Err(MooFileError::DocumentNotFound);
+                }
+                // An upsert whose seeded `_id` already exists (e.g. filter
+                // `{_id: "x", status: "y"}` where x exists but status does
+                // not match) is a duplicate-key error, as in MongoDB —
+                // `insert_locked` owns that check.
+                let new_doc = seed_and_apply(&where_clause, spec)?;
+                let new_id = new_doc.get_str("_id").expect("seed sets _id").to_string();
+                insert_locked(inner, new_doc, &new_id)?;
+                return Ok(true);
             }
             let old_doc = &docs[0];
             let old_id = old_doc.get_str("_id").unwrap().to_string();
 
-            let mut new_doc = apply_update(old_doc, set.as_ref(), unset.as_ref(), inc.as_ref());
+            let mut new_doc = apply_update(old_doc, spec)?;
             new_doc = inner.apply_auto_embed(new_doc)?;
 
             inner.storage.append(RECORD_REPLACEMENT, &new_doc)?;
             inner.index_manager.remove(&old_id);
             inner.index_manager.add(new_doc);
             inner.total_records += 1;
-            Ok(())
+            Ok(true)
         })?;
         inner.dirty = true;
         Ok(true)
     }
 
+    /// Update every document matching `where_clause` with the classic
+    /// `set`/`unset`/`inc` operators. See [`Collection::update_many_spec`].
     pub fn update_many(
         &self,
         where_clause: Document,
         set: Option<Document>,
         unset: Option<Vec<String>>,
         inc: Option<Document>,
+    ) -> Result<usize, MooFileError> {
+        let spec = UpdateSpec {
+            set: set.as_ref(),
+            unset: unset.as_ref(),
+            inc: inc.as_ref(),
+            ..Default::default()
+        };
+        self.update_many_spec(where_clause, &spec)
+    }
+
+    /// Update every document matching `where_clause`. With `spec.upsert` and
+    /// no matches, inserts exactly one document (MongoDB's `update_many`
+    /// upsert semantics) and returns 1.
+    pub fn update_many_spec(
+        &self,
+        where_clause: Document,
+        spec: &UpdateSpec<'_>,
     ) -> Result<usize, MooFileError> {
         let mut inner = self.inner.write().expect("lock poisoned");
         inner.require_write()?;
@@ -897,7 +962,7 @@ impl Collection {
             let mut count = 0;
             for old_doc in &docs {
                 let old_id = old_doc.get_str("_id").unwrap().to_string();
-                let mut new_doc = apply_update(old_doc, set.as_ref(), unset.as_ref(), inc.as_ref());
+                let mut new_doc = apply_update(old_doc, spec)?;
                 new_doc = inner.apply_auto_embed(new_doc)?;
                 let batch = inner.batch.as_mut().unwrap();
                 storage::validate_doc(&new_doc)?;
@@ -908,21 +973,41 @@ impl Collection {
                 batch.count += 1;
                 count += 1;
             }
+            if count == 0 && spec.upsert {
+                let new_doc = seed_and_apply(&where_clause, spec)?;
+                let new_id = new_doc.get_str("_id").expect("seed sets _id").to_string();
+                let new_doc = inner.apply_auto_embed(new_doc)?;
+                let batch = inner.batch.as_mut().unwrap();
+                storage::validate_doc(&new_doc)?;
+                batch.records.push((RECORD_LIVE, new_doc.clone()));
+                batch.index_ops.push(BatchIndexOp::Add(new_doc.clone()));
+                batch.overlay.insert(new_id, Some(new_doc));
+                batch.count += 1;
+                return Ok(1);
+            }
             return Ok(count);
         }
 
         // One lock hold for the whole operation: taking it per document meant
         // N flock/unflock pairs and N reconciliations, and let another writer
         // interleave in the middle of a bulk update.
+        let upserted = std::cell::Cell::new(false);
         let count = inner.with_write_lock(|inner| {
             let docs_arc = inner.index_manager.get_matching(&where_clause);
             let docs: Vec<Document> = docs_arc.iter().filter_map(|d| d.to_document().ok()).collect();
+            if docs.is_empty() && spec.upsert {
+                let new_doc = seed_and_apply(&where_clause, spec)?;
+                let new_id = new_doc.get_str("_id").expect("seed sets _id").to_string();
+                insert_locked(inner, new_doc, &new_id)?;
+                upserted.set(true);
+                return Ok(1usize);
+            }
             let mut count = 0;
 
             for old_doc in &docs {
                 let old_id = old_doc.get_str("_id").unwrap().to_string();
                 let mut new_doc =
-                    apply_update(old_doc, set.as_ref(), unset.as_ref(), inc.as_ref());
+                    apply_update(old_doc, spec)?;
                 new_doc = inner.apply_auto_embed(new_doc)?;
 
                 inner.storage.append(RECORD_REPLACEMENT, &new_doc)?;
@@ -937,7 +1022,9 @@ impl Collection {
         if count > 0 {
             inner.dirty = true;
             // A bulk update removes and re-adds every matched document, so it
-            // frees exactly as much as `delete_many` does.
+            // frees exactly as much as `delete_many` does. An upsert insert
+            // frees nothing, but the heap trim is harmless either way.
+            let _ = upserted;
             trim_heap();
         }
         Ok(count)
@@ -1872,47 +1959,200 @@ impl CollectionInner {
 // Update operators
 // ---------------------------------------------------------------------------
 
-fn apply_update(
-    doc: &Document,
-    set: Option<&Document>,
-    unset: Option<&Vec<String>>,
-    inc: Option<&Document>,
-) -> Document {
+/// The full set of update operations for one `update_one`/`update_many`
+/// call. One struct keeps the core's public surface stable while operators
+/// are added: the classic four-argument `update_one`/`update_many` (which
+/// the C ABI and every non-Python binding call) delegate here with the
+/// extra fields defaulted.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UpdateSpec<'a> {
+    pub set: Option<&'a Document>,
+    pub unset: Option<&'a Vec<String>>,
+    pub inc: Option<&'a Document>,
+    /// `$push` — append each value as one array element (field created as
+    /// an array when missing).
+    pub push: Option<&'a Document>,
+    /// `$addToSet` — append only values not already present.
+    pub add_to_set: Option<&'a Document>,
+    /// `$pull` — remove every array element matching the operand.
+    pub pull: Option<&'a Document>,
+    /// Insert a document seeded from the filter when nothing matches.
+    pub upsert: bool,
+}
+
+fn apply_update(doc: &Document, spec: &UpdateSpec<'_>) -> Result<Document, MooFileError> {
     let mut new_doc = doc.clone();
 
-    if let Some(set_dict) = set {
+    if let Some(set_dict) = spec.set {
         for (k, v) in set_dict {
             new_doc.insert(k, v.clone());
         }
     }
 
-    if let Some(fields) = unset {
+    if let Some(fields) = spec.unset {
         for field in fields {
             new_doc.remove(field);
         }
     }
 
-    if let Some(inc_dict) = inc {
+    if let Some(inc_dict) = spec.inc {
         for (field, delta) in inc_dict {
-            let current = new_doc.get(field).and_then(|v| match v {
-                Bson::Int32(i) => Some(*i as f64),
-                Bson::Int64(i) => Some(*i as f64),
-                Bson::Double(f) => Some(*f),
-                _ => None,
-            }).unwrap_or(0.0);
+            // Integer + integer stays an integer (MongoDB's type behaviour,
+            // and what the pure-Python backend always did); any double — or
+            // an i64 overflow — makes the result a double. The old f64-only
+            // path turned `inc` on an Int32 field into a Double, which the
+            // Python backend did not do.
+            let (current, cur_is_int) = new_doc.get(field).map(|v| match v {
+                Bson::Int32(i) => (*i as f64, true),
+                Bson::Int64(i) => (*i as f64, true),
+                Bson::Double(f) => (*f, false),
+                _ => (0.0, true),
+            }).unwrap_or((0.0, true));
 
-            let delta_val = match delta {
-                Bson::Int32(i) => *i as f64,
-                Bson::Int64(i) => *i as f64,
-                Bson::Double(f) => *f,
-                _ => 0.0,
+            let (delta_val, delta_is_int) = match delta {
+                Bson::Int32(i) => (*i as f64, true),
+                Bson::Int64(i) => (*i as f64, true),
+                Bson::Double(f) => (*f, false),
+                _ => (0.0, true),
             };
 
-            new_doc.insert(field, current + delta_val);
+            if cur_is_int && delta_is_int {
+                let sum = current as i64 + delta_val as i64;
+                new_doc.insert(
+                    field,
+                    match i32::try_from(sum) {
+                        Ok(i) => Bson::Int32(i),
+                        Err(_) => Bson::Int64(sum),
+                    },
+                );
+            } else {
+                new_doc.insert(field, current + delta_val);
+            }
         }
     }
 
-    new_doc
+    if let Some(push_dict) = spec.push {
+        for (field, value) in push_dict {
+            push_value(&mut new_doc, field, value, false)?;
+        }
+    }
+
+    if let Some(ats_dict) = spec.add_to_set {
+        for (field, value) in ats_dict {
+            push_value(&mut new_doc, field, value, true)?;
+        }
+    }
+
+    if let Some(pull_dict) = spec.pull {
+        for (field, operand) in pull_dict {
+            pull_value(&mut new_doc, field, operand)?;
+        }
+    }
+
+    Ok(new_doc)
+}
+
+/// `$push`/`$addToSet`: append `value` as ONE element (an array operand is
+/// appended as an array element, as MongoDB's `$push` without `$each`
+/// does). A missing field is created as an array; an existing non-array
+/// field is an error, as in MongoDB. `add_to_set` skips values already
+/// present (equality via the filter engine's own value comparison, so
+/// Int32(5) and Double(5.0) count as present).
+fn push_value(
+    doc: &mut Document,
+    field: &str,
+    value: &Bson,
+    add_to_set: bool,
+) -> Result<(), MooFileError> {
+    match doc.get(field) {
+        None => {
+            doc.insert(field, Bson::Array(vec![value.clone()]));
+            Ok(())
+        }
+        Some(Bson::Array(_)) => {
+            if add_to_set {
+                let present = doc
+                    .get_array(field)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .any(|e| query::element_matches_query(e, value));
+                if present {
+                    return Ok(());
+                }
+            }
+            if let Some(arr) = doc.get_array_mut(field).ok() {
+                arr.push(value.clone());
+            }
+            Ok(())
+        }
+        Some(other) => Err(MooFileError::InvalidUpdate(format!(
+            "cannot apply ${} to field '{field}': not an array (got {:?})",
+            if add_to_set { "addToSet" } else { "push" },
+            other.element_type()
+        ))),
+    }
+}
+
+/// `$pull`: remove every array element matching `operand` — a scalar is
+/// removed by equality, a document is applied as a per-element condition
+/// (the same grammar `$all` operands use). A missing field is a no-op; an
+/// existing non-array field is an error, as in MongoDB.
+fn pull_value(doc: &mut Document, field: &str, operand: &Bson) -> Result<(), MooFileError> {
+    match doc.get(field) {
+        None => Ok(()),
+        Some(Bson::Array(_)) => {
+            if let Some(arr) = doc.get_array_mut(field).ok() {
+                arr.retain(|e| !query::element_matches_query(e, operand));
+            }
+            Ok(())
+        }
+        Some(other) => Err(MooFileError::InvalidUpdate(format!(
+            "cannot apply $pull to field '{field}': not an array (got {:?})",
+            other.element_type()
+        ))),
+    }
+}
+
+/// Build the document an upsert inserts: seeded from the filter's equality
+/// conditions (bare values and `$eq`; `$and`/`$or` and range/`$in`
+/// conditions seed nothing, as in MongoDB), an `_id` from the filter when it
+/// carries a string one, otherwise generated — then every update operation
+/// in `spec` applied on top.
+fn seed_and_apply(
+    where_clause: &Document,
+    spec: &UpdateSpec<'_>,
+) -> Result<Document, MooFileError> {
+    let mut doc = Document::new();
+    for (k, v) in where_clause {
+        if k.starts_with('$') {
+            continue;
+        }
+        match v {
+            Bson::Document(ops) if query::is_operator_doc(v) => {
+                if let Some(eq) = ops.get("$eq") {
+                    doc.insert(k.clone(), eq.clone());
+                }
+            }
+            other => {
+                doc.insert(k.clone(), other.clone());
+            }
+        }
+    }
+    if !doc.contains_key("_id") {
+        doc.insert("_id", Bson::String(generate_id()));
+    }
+    match doc.get("_id") {
+        Some(Bson::String(_)) => {}
+        Some(other) => {
+            return Err(MooFileError::InvalidId(format!(
+                "{:?}",
+                other.element_type()
+            )))
+        }
+        None => unreachable!("seed always sets _id"),
+    }
+    apply_update(&doc, spec)
 }
 
 // ---------------------------------------------------------------------------
@@ -2882,6 +3122,238 @@ mod tests {
 
         db.close().unwrap();
     }
+    // ------------------------------------------------------------------
+    // Tier-1 parity work (2026-12-06): upsert, array update operators,
+    // multi-key sort with fallbacks, array-element indexing.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn upsert_inserts_then_updates() {
+        let (_dir, path) = setup();
+        let db = Collection::builder(&path).open().unwrap();
+        let updated = db
+            .update_one_spec(
+                doc! { "_id": "u1" },
+                &UpdateSpec { set: Some(&doc! { "n": 1 }), upsert: true, ..Default::default() },
+            )
+            .unwrap();
+        assert!(updated);
+        let d = db.find_one(doc! { "_id": "u1" }).unwrap().unwrap();
+        assert_eq!(d.get_i32("n").unwrap(), 1);
+        // Second call updates instead of inserting.
+        db.update_one_spec(
+            doc! { "_id": "u1" },
+            &UpdateSpec { inc: Some(&doc! { "n": 2 }), upsert: true, ..Default::default() },
+        )
+        .unwrap();
+        let d = db.find_one(doc! { "_id": "u1" }).unwrap().unwrap();
+        assert_eq!(d.get_i32("n").unwrap(), 3);
+        assert_eq!(db.count(doc! {}).unwrap(), 1);
+    }
+
+    #[test]
+    fn upsert_seeds_from_filter_equality() {
+        let (_dir, path) = setup();
+        let db = Collection::builder(&path).open().unwrap();
+        db.update_one_spec(
+            doc! { "kind": "k", "status": { "$eq": "new" } },
+            &UpdateSpec { set: Some(&doc! { "v": 2 }), upsert: true, ..Default::default() },
+        )
+        .unwrap();
+        let d = db.find_one(doc! { "kind": "k" }).unwrap().unwrap();
+        assert_eq!(d.get_str("status").unwrap(), "new");
+        assert_eq!(d.get_i32("v").unwrap(), 2);
+        // Without upsert: DocumentNotFound, and nothing is written.
+        let err = db
+            .update_one_spec(
+                doc! { "kind": "absent" },
+                &UpdateSpec { set: Some(&doc! { "x": 1 }), ..Default::default() },
+            )
+            .unwrap_err();
+        assert!(matches!(err, MooFileError::DocumentNotFound));
+        assert_eq!(db.count(doc! {}).unwrap(), 1);
+    }
+
+    #[test]
+    fn upsert_with_existing_id_but_nonmatching_filter_is_duplicate_key() {
+        let (_dir, path) = setup();
+        let db = Collection::builder(&path).open().unwrap();
+        db.insert(doc! { "_id": "x", "status": "a" }).unwrap();
+        let err = db
+            .update_one_spec(
+                doc! { "_id": "x", "status": "b" },
+                &UpdateSpec { set: Some(&doc! { "v": 1 }), upsert: true, ..Default::default() },
+            )
+            .unwrap_err();
+        assert!(matches!(err, MooFileError::DuplicateKey(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn update_many_upsert_inserts_exactly_one() {
+        let (_dir, path) = setup();
+        let db = Collection::builder(&path).open().unwrap();
+        let n = db
+            .update_many_spec(
+                doc! { "kind": "k" },
+                &UpdateSpec { set: Some(&doc! { "v": 1 }), upsert: true, ..Default::default() },
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(db.count(doc! {}).unwrap(), 1);
+    }
+
+    #[test]
+    fn push_add_to_set_pull() {
+        let (_dir, path) = setup();
+        let db = Collection::builder(&path).open().unwrap();
+        db.insert(doc! { "_id": "d", "log": ["e1"], "n": 5 }).unwrap();
+        db.update_one_spec(
+            doc! { "_id": "d" },
+            &UpdateSpec { push: Some(&doc! { "log": "e2" }), ..Default::default() },
+        )
+        .unwrap();
+        // add_to_set: duplicate is a no-op, new value appends.
+        db.update_one_spec(
+            doc! { "_id": "d" },
+            &UpdateSpec { add_to_set: Some(&doc! { "log": "e2" }), ..Default::default() },
+        )
+        .unwrap();
+        db.update_one_spec(
+            doc! { "_id": "d" },
+            &UpdateSpec { add_to_set: Some(&doc! { "log": "e3" }), ..Default::default() },
+        )
+        .unwrap();
+        db.update_one_spec(
+            doc! { "_id": "d" },
+            &UpdateSpec { pull: Some(&doc! { "log": "e1" }), ..Default::default() },
+        )
+        .unwrap();
+        let d = db.find_one(doc! { "_id": "d" }).unwrap().unwrap();
+        assert_eq!(
+            d.get_array("log").unwrap(),
+            &vec![Bson::String("e2".into()), Bson::String("e3".into())]
+        );
+        // push creates a missing field as an array.
+        db.update_one_spec(
+            doc! { "_id": "d" },
+            &UpdateSpec { push: Some(&doc! { "fresh": 1 }), ..Default::default() },
+        )
+        .unwrap();
+        let d = db.find_one(doc! { "_id": "d" }).unwrap().unwrap();
+        assert_eq!(d.get_array("fresh").unwrap(), &vec![Bson::Int32(1)]);
+        // push/pull on an existing non-array field is an error, as in MongoDB.
+        let err = db
+            .update_one_spec(
+                doc! { "_id": "d" },
+                &UpdateSpec { push: Some(&doc! { "n": 1 }), ..Default::default() },
+            )
+            .unwrap_err();
+        assert!(matches!(err, MooFileError::InvalidUpdate(_)), "got {err:?}");
+        let err = db
+            .update_one_spec(
+                doc! { "_id": "d" },
+                &UpdateSpec { pull: Some(&doc! { "n": 1 }), ..Default::default() },
+            )
+            .unwrap_err();
+        assert!(matches!(err, MooFileError::InvalidUpdate(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn pull_with_condition_operand() {
+        let (_dir, path) = setup();
+        let db = Collection::builder(&path).open().unwrap();
+        db.insert(doc! {
+            "_id": "d",
+            "items": [
+                doc! { "sku": "x", "q": 1 },
+                doc! { "sku": "y", "q": 5 },
+            ]
+        })
+        .unwrap();
+        db.update_one_spec(
+            doc! { "_id": "d" },
+            &UpdateSpec { pull: Some(&doc! { "items": { "q": { "$lt": 3 } } }), ..Default::default() },
+        )
+        .unwrap();
+        let d = db.find_one(doc! { "_id": "d" }).unwrap().unwrap();
+        let items = d.get_array("items").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].as_document().unwrap().get_str("sku").unwrap(), "y");
+    }
+
+    #[test]
+    fn multi_key_sort_with_fallbacks_and_tiebreak() {
+        let (_dir, path) = setup();
+        let db = Collection::builder(&path).open().unwrap();
+        db.insert(doc! { "_id": "a", "created": 1, "modified": 100 }).unwrap();
+        db.insert(doc! { "_id": "b", "created": 50 }).unwrap();
+        db.insert(doc! { "_id": "c", "created": 10, "modified": 100 }).unwrap();
+        let keys = vec![
+            ("modified".to_string(), true, vec!["created".to_string()]),
+            ("created".to_string(), true, vec![]),
+        ];
+        let ids: Vec<String> = db
+            .find(doc! {})
+            .unwrap()
+            .sort_multi(keys)
+            .to_list()
+            .unwrap()
+            .iter()
+            .map(|d| d.get_str("_id").unwrap().to_string())
+            .collect();
+        // a,c resolve to modified=100 (b falls back to created=50); the
+        // a/c tie breaks on created descending: c(10) before a(1).
+        assert_eq!(ids, vec!["c".to_string(), "a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn array_elements_are_indexed() {
+        let (_dir, path) = setup();
+        let db = Collection::builder(&path).index("tags").index("ts").open().unwrap();
+        db.insert(doc! { "_id": "1", "tags": ["a", "b"], "ts": 10 }).unwrap();
+        db.insert(doc! { "_id": "2", "tags": "a", "ts": 5 }).unwrap();
+        db.insert(doc! { "_id": "3", "tags": ["c"], "ts": 20 }).unwrap();
+        let ids = |filter: bson::Document| -> Vec<String> {
+            db.find(filter)
+                .unwrap()
+                .to_list()
+                .unwrap()
+                .iter()
+                .map(|d| d.get_str("_id").unwrap().to_string())
+                .collect()
+        };
+        // Eq on an indexed field finds array-element holders through the
+        // same index path as scalar values.
+        let mut got = ids(doc! { "tags": "a" });
+        got.sort();
+        assert_eq!(got, vec!["1".to_string(), "2".to_string()]);
+        // Range on an indexed array field matches by element.
+        let mut got = ids(doc! { "ts": { "$gte": 10 } });
+        got.sort();
+        assert_eq!(got, vec!["1".to_string(), "3".to_string()]);
+        // Whole-array equality still works (scan path).
+        let mut got = ids(doc! { "tags": ["a", "b"] });
+        got.sort();
+        assert_eq!(got, vec!["1".to_string()]);
+        // $in over array elements.
+        let mut got = ids(doc! { "tags": { "$in": ["b", "c"] } });
+        got.sort();
+        assert_eq!(got, vec!["1".to_string(), "3".to_string()]);
+    }
+
+    #[test]
+    fn inc_keeps_integers_integers() {
+        let (_dir, path) = setup();
+        let db = Collection::builder(&path).open().unwrap();
+        db.insert(doc! { "_id": "d", "n": 5 }).unwrap();
+        db.update_one(doc! { "_id": "d" }, None, None, Some(doc! { "n": 3 }))
+            .unwrap();
+        let d = db.find_one(doc! { "_id": "d" }).unwrap().unwrap();
+        // Integer + integer stays an integer (the pure-Python backend's
+        // long-standing behaviour and MongoDB's type rule); the old f64-only
+        // path returned a Double here.
+        assert_eq!(d.get_i32("n").unwrap(), 8);
+    }
 }
 
 #[cfg(test)]
@@ -3018,4 +3490,5 @@ mod dim_guard_tests {
         m.add(doc! { "_id": "b", "summary": "no vector here" });
         assert!(detect_vector_dim_mismatches(&m, &widths(384)).is_empty());
     }
+
 }

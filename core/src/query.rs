@@ -94,26 +94,42 @@ fn eval_field_condition(field_val: Option<&Bson>, condition: &Bson) -> bool {
         }
     }
     match condition {
-        c if !is_operator_doc(c) => values_equal(field_val, c),
+        c if !is_operator_doc(c) => bare_condition_matches(field_val, c),
         Bson::Document(ops) => {
             for (op, op_val) in ops {
                 match op.as_str() {
-                    "$eq" => { if !values_equal(field_val, op_val) { return false; } }
-                    "$ne" => { if values_equal(field_val, op_val) { return false; } }
-                    "$gt" => { if !cmp_op(field_val, op_val, std::cmp::Ordering::Greater) { return false; } }
+                    "$eq" => { if !eq_matches(field_val, op_val) { return false; } }
+                    "$ne" => { if eq_matches(field_val, op_val) { return false; } }
+                    "$gt" => { if !range_matches(field_val, op_val, std::cmp::Ordering::Greater, false) { return false; } }
                     "$gte" => {
-                        if !cmp_op_inclusive(field_val, op_val, std::cmp::Ordering::Greater) { return false; }
+                        if !range_matches(field_val, op_val, std::cmp::Ordering::Greater, true) { return false; }
                     }
-                    "$lt" => { if !cmp_op(field_val, op_val, std::cmp::Ordering::Less) { return false; } }
+                    "$lt" => { if !range_matches(field_val, op_val, std::cmp::Ordering::Less, false) { return false; } }
                     "$lte" => {
-                        if !cmp_op_inclusive(field_val, op_val, std::cmp::Ordering::Less) { return false; }
+                        if !range_matches(field_val, op_val, std::cmp::Ordering::Less, true) { return false; }
                     }
                     "$in" => match op_val {
-                        Bson::Array(arr) => { if !arr.iter().any(|o| values_equal(field_val, o)) { return false; } }
+                        Bson::Array(list) => {
+                            if !in_matches(field_val, list) { return false; }
+                        }
                         _ => return false,
                     },
                     "$nin" => match op_val {
-                        Bson::Array(arr) => { if arr.iter().any(|o| values_equal(field_val, o)) { return false; } }
+                        Bson::Array(list) => {
+                            if in_matches(field_val, list) { return false; }
+                        }
+                        _ => return false,
+                    },
+                    "$all" => match op_val {
+                        Bson::Array(queries) => {
+                            let arr = match field_val {
+                                Some(Bson::Array(a)) => a,
+                                _ => return false,
+                            };
+                            for q in queries {
+                                if !arr.iter().any(|e| element_matches_query(e, q)) { return false; }
+                            }
+                        }
                         _ => return false,
                     },
                     "$exists" => {
@@ -138,7 +154,97 @@ fn eval_field_condition(field_val: Option<&Bson>, condition: &Bson) -> bool {
     }
 }
 
-fn is_operator_doc(val: &Bson) -> bool {
+/// MongoDB's array semantics for a bare (non-operator) condition: an array
+/// field matches when the array itself equals the condition, or when any
+/// element matches — scalar elements by equality, document elements by
+/// sub-filter (`{items: {sku: "x"}}` against an array of item docs).
+fn bare_condition_matches(field_val: Option<&Bson>, condition: &Bson) -> bool {
+    if let Some(Bson::Array(arr)) = field_val {
+        if values_equal(field_val, condition) {
+            return true;
+        }
+        return arr.iter().any(|e| element_satisfies(e, condition));
+    }
+    values_equal(field_val, condition)
+}
+
+/// Does a single array element satisfy a bare condition? Scalar elements
+/// compare by equality; document elements are tested as sub-filters.
+fn element_satisfies(elem: &Bson, condition: &Bson) -> bool {
+    if let Bson::Document(sub) = condition {
+        if !is_operator_doc(condition) {
+            return match elem {
+                Bson::Document(e) => matches(e, sub),
+                _ => false,
+            };
+        }
+    }
+    values_equal(Some(elem), condition)
+}
+
+/// Does a single array element satisfy a `$all` query operand? Operands may
+/// be scalars, sub-filter documents, or operator expressions. Also used by
+/// `$pull`, whose operand follows the same grammar.
+pub(crate) fn element_matches_query(elem: &Bson, q: &Bson) -> bool {
+    if let Bson::Document(_) = q {
+        if is_operator_doc(q) {
+            return eval_field_condition(Some(elem), q);
+        }
+    }
+    element_satisfies(elem, q)
+}
+
+/// `$eq`/`$ne` with MongoDB's array rule: an array field matches when the
+/// whole value equals the operand, or — when the operand is not itself an
+/// array — when any element does.
+fn eq_matches(field_val: Option<&Bson>, operand: &Bson) -> bool {
+    if let Some(Bson::Array(arr)) = field_val {
+        if !matches!(operand, Bson::Array(_)) && arr.iter().any(|e| values_equal(Some(e), operand)) {
+            return true;
+        }
+    }
+    values_equal(field_val, operand)
+}
+
+/// Range operators with MongoDB's array rule: an array field matches when
+/// any element falls in the range. Non-array fields compare as before.
+fn range_matches(
+    field_val: Option<&Bson>,
+    op_val: &Bson,
+    target: std::cmp::Ordering,
+    inclusive: bool,
+) -> bool {
+    if let Some(Bson::Array(arr)) = field_val {
+        return arr.iter().any(|e| {
+            let ev = Some(e);
+            if inclusive {
+                cmp_op_inclusive(ev, op_val, target)
+            } else {
+                cmp_op(ev, op_val, target)
+            }
+        });
+    }
+    if inclusive {
+        cmp_op_inclusive(field_val, op_val, target)
+    } else {
+        cmp_op(field_val, op_val, target)
+    }
+}
+
+/// `$in`/`$nin` with MongoDB's array rule: an array field matches when any
+/// element is in the list, or the whole value is.
+fn in_matches(field_val: Option<&Bson>, list: &[Bson]) -> bool {
+    let in_list = |v: &Bson| list.iter().any(|o| values_equal(Some(v), o));
+    if let Some(Bson::Array(arr)) = field_val {
+        return arr.iter().any(in_list) || list.iter().any(|o| values_equal(field_val, o));
+    }
+    match field_val {
+        None => false,
+        Some(v) => in_list(v),
+    }
+}
+
+pub(crate) fn is_operator_doc(val: &Bson) -> bool {
     match val {
         Bson::Document(d) => d.keys().any(|k| k.starts_with('$')),
         _ => false,
@@ -147,7 +253,7 @@ fn is_operator_doc(val: &Bson) -> bool {
 
 /// Field-level operators understood by [`eval_field_condition`].
 const FIELD_OPERATORS: &[&str] = &[
-    "$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$elemMatch",
+    "$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$all", "$exists", "$elemMatch",
 ];
 
 /// Check a filter for structural errors before it is evaluated.
@@ -297,13 +403,26 @@ fn comparable(a: &Bson, b: &Bson) -> bool {
 // Query builder
 // ---------------------------------------------------------------------------
 
+/// One sort key: a field, a direction, and an optional chain of fallback
+/// fields. The sort value of a document for this key is the first field in
+/// `[field, ..fallbacks]` that is present and not null — MongoDB has no
+/// coalesce in sort, but "order by modified, falling back to created" is a
+/// real embedded-store need (BotTalk's "last activity" ordering), and
+/// expressing it store-side keeps skip/limit a true top-N instead of forcing
+/// callers to fetch the whole matching set and sort in their own language.
+#[derive(Debug, Clone)]
+pub struct SortKey {
+    pub(crate) field: String,
+    pub(crate) desc: bool,
+    pub(crate) fallbacks: Vec<String>,
+}
+
 /// Lazy query chain.
 #[derive(Debug, Clone)]
 pub struct Query {
     pub(crate) inner: Arc<RwLock<CollectionInner>>,
     pub(crate) filter: Document,
-    pub(crate) sort_key: Option<String>,
-    pub(crate) sort_desc: bool,
+    pub(crate) sort_keys: Vec<SortKey>,
     pub(crate) skip_n: usize,
     pub(crate) limit_n: Option<usize>,
     pub(crate) group_field: Option<String>,
@@ -315,8 +434,7 @@ impl Query {
         Self {
             inner,
             filter,
-            sort_key: None,
-            sort_desc: false,
+            sort_keys: Vec::new(),
             skip_n: 0,
             limit_n: None,
             group_field: None,
@@ -325,8 +443,26 @@ impl Query {
     }
 
     pub fn sort(mut self, field: impl Into<String>, descending: bool) -> Self {
-        self.sort_key = Some(field.into());
-        self.sort_desc = descending;
+        self.sort_keys = vec![SortKey {
+            field: field.into(),
+            desc: descending,
+            fallbacks: Vec::new(),
+        }];
+        self
+    }
+
+    /// Multi-key sort. Each key is `(field, descending, fallbacks)`; keys are
+    /// applied most-significant first. A key whose whole fallback chain is
+    /// missing sorts as null (MongoDB's type rank: first ascending, last
+    /// descending), same as a single missing field.
+    pub fn sort_multi(
+        mut self,
+        keys: Vec<(String, bool, Vec<String>)>,
+    ) -> Self {
+        self.sort_keys = keys
+            .into_iter()
+            .map(|(field, desc, fallbacks)| SortKey { field, desc, fallbacks })
+            .collect();
         self
     }
 
@@ -503,7 +639,7 @@ impl Query {
         // Unsorted and ungrouped, only the first `skip + limit` matches can
         // survive truncation, so the index needn't produce the rest.
         let wanted = match self.limit_n {
-            Some(n) if self.sort_key.is_none() && self.group_field.is_none() => self.skip_n.saturating_add(n),
+            Some(n) if self.sort_keys.is_empty() && self.group_field.is_none() => self.skip_n.saturating_add(n),
             _ => usize::MAX,
         };
         let matched: Vec<Arc<bson::raw::RawDocumentBuf>> =
@@ -519,12 +655,14 @@ impl Query {
             wanted.extend(self.agg_funcs.iter().filter_map(AggFunc::field));
             let projected: Vec<Document> = matched.iter().map(|raw| project(raw, &wanted)).collect();
             let mut docs = apply_group_agg(projected, field, &self.agg_funcs);
-            if let Some(ref key) = self.sort_key {
+            if let Some(first) = self.sort_keys.first() {
+                let key = &first.field;
+                let desc = first.desc;
                 docs.sort_by(|a, b| {
                     let va = a.get(key);
                     let vb = b.get(key);
                     let ord = value_cmp(va.unwrap_or(&Bson::Null), vb.unwrap_or(&Bson::Null));
-                    if self.sort_desc { ord.reverse() } else { ord }
+                    if desc { ord.reverse() } else { ord }
                 });
             }
             if self.skip_n > 0 {
@@ -538,7 +676,7 @@ impl Query {
 
         let mut docs = matched;
 
-        if let Some(ref key) = self.sort_key {
+        if !self.sort_keys.is_empty() {
             // Decorate-sort-undecorate: extract the sort key once per
             // document (an O(fields-in-doc) raw byte scan + one `Bson::
             // try_from` conversion each — the only real added cost of raw
@@ -551,16 +689,30 @@ impl Query {
             // this fix; this restores it to roughly the pre-raw-storage
             // cost (one lookup per element, same as `Document::get()`'s
             // O(1) hash lookup — just a pricier lookup, not a repeated one).
-            let mut keyed: Vec<(Option<Bson>, Arc<bson::raw::RawDocumentBuf>)> = docs
+            //
+            // With multiple keys each document carries one resolved value
+            // per key (first present, non-null field of the key's fallback
+            // chain), and the comparator walks the keys most-significant
+            // first. A missing chain resolves to `None`, which compares as
+            // `Bson::Null` — exactly what a single missing field did before.
+            let mut keyed: Vec<(Vec<Option<Bson>>, Arc<bson::raw::RawDocumentBuf>)> = docs
                 .into_iter()
                 .map(|d| {
-                    let k = d.get(key).ok().flatten().and_then(|v| Bson::try_from(v).ok());
-                    (k, d)
+                    let vals = self
+                        .sort_keys
+                        .iter()
+                        .map(|k| sort_value_for(&d, k))
+                        .collect();
+                    (vals, d)
                 })
                 .collect();
             keyed.sort_by(|(ka, _), (kb, _)| {
-                let ord = value_cmp(ka.as_ref().unwrap_or(&Bson::Null), kb.as_ref().unwrap_or(&Bson::Null));
-                if self.sort_desc { ord.reverse() } else { ord }
+                for (k, (a, b)) in self.sort_keys.iter().zip(ka.iter().zip(kb.iter())) {
+                    let ord = value_cmp(a.as_ref().unwrap_or(&Bson::Null), b.as_ref().unwrap_or(&Bson::Null));
+                    let ord = if k.desc { ord.reverse() } else { ord };
+                    if ord != std::cmp::Ordering::Equal { return ord; }
+                }
+                std::cmp::Ordering::Equal
             });
             docs = keyed.into_iter().map(|(_, d)| d).collect();
         }
@@ -583,7 +735,7 @@ impl Query {
     }
 
     pub fn count(self) -> Result<usize, MooFileError> {
-        if self.group_field.is_none() && self.sort_key.is_none() && self.skip_n == 0 {
+        if self.group_field.is_none() && self.sort_keys.is_empty() && self.skip_n == 0 {
             refresh_inner(&self.inner)?;
             let inner = self.inner.read().expect("lock poisoned");
             return Ok(inner.index_manager.count_matching(&self.filter));
@@ -1146,6 +1298,22 @@ fn project(raw: &bson::raw::RawDocumentBuf, fields: &[&str]) -> Document {
     out
 }
 
+/// The sort value of one document for one [`SortKey`]: the first field of
+/// the key's fallback chain that is present and not null. `None` (whole
+/// chain missing) compares as `Bson::Null`, as a missing field always did.
+fn sort_value_for(d: &bson::raw::RawDocumentBuf, k: &SortKey) -> Option<Bson> {
+    for f in std::iter::once(&k.field).chain(k.fallbacks.iter()) {
+        if let Ok(Some(v)) = d.get(f) {
+            if let Ok(b) = Bson::try_from(v) {
+                if !matches!(b, Bson::Null) {
+                    return Some(b);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn apply_group_agg(
     docs: Vec<Document>,
     group_field: &str,
@@ -1162,14 +1330,28 @@ fn apply_group_agg(
     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut groups: Vec<(Bson, Vec<Document>)> = Vec::new();
 
+    // MongoDB's `$group` on an array field groups by each element (the
+    // auto-$unwind behaviour), so `group("tags")` over a collection of
+    // tagged documents is a tag frequency count instead of a Python loop
+    // over every whole document. An empty array contributes no groups (as
+    // `$unwind` drops the document); an element repeated within one
+    // document contributes to its group once per occurrence, matching the
+    // per-element counting a caller's own loop would do. Missing/null
+    // fields still group under `Bson::Null` as before.
     for doc in docs {
         let value = doc.get(group_field).cloned().unwrap_or(Bson::Null);
-        let key = value.to_string();
-        match index.get(&key) {
-            Some(&i) => groups[i].1.push(doc),
-            None => {
-                index.insert(key, groups.len());
-                groups.push((value, vec![doc]));
+        let keys: Vec<Bson> = match &value {
+            Bson::Array(arr) => arr.clone(),
+            _ => vec![value.clone()],
+        };
+        for k in keys {
+            let key = k.to_string();
+            match index.get(&key) {
+                Some(&i) => groups[i].1.push(doc.clone()),
+                None => {
+                    index.insert(key, groups.len());
+                    groups.push((k, vec![doc.clone()]));
+                }
             }
         }
     }
@@ -1414,5 +1596,101 @@ mod validation_tests {
                 "expected InvalidFilter for {bad:?}"
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // MongoDB array semantics (Tier-1 parity work, 2026-12-06)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn array_bare_eq_matches_elements_and_whole_value() {
+        let doc = doc! { "tags": ["a", "b"] };
+        assert!(matches(&doc, &doc! { "tags": "a" }));
+        assert!(matches(&doc, &doc! { "tags": "b" }));
+        assert!(!matches(&doc, &doc! { "tags": "c" }));
+        // Whole-array equality still matches.
+        assert!(matches(&doc, &doc! { "tags": ["a", "b"] }));
+        // A scalar field is unaffected: it never matches an array operand.
+        let s = doc! { "tags": "a" };
+        assert!(matches(&s, &doc! { "tags": "a" }));
+        assert!(!matches(&s, &doc! { "tags": ["a"] }));
+    }
+
+    #[test]
+    fn array_ne_negates_element_matching() {
+        let doc = doc! { "tags": ["a", "b"] };
+        assert!(!matches(&doc, &doc! { "tags": { "$ne": "a" } }));
+        assert!(matches(&doc, &doc! { "tags": { "$ne": "c" } }));
+    }
+
+    #[test]
+    fn array_range_matches_any_element() {
+        let doc = doc! { "scores": [1, 10, 20] };
+        assert!(matches(&doc, &doc! { "scores": { "$gt": 5 } }));
+        assert!(matches(&doc, &doc! { "scores": { "$gte": 20 } }));
+        assert!(!matches(&doc, &doc! { "scores": { "$lt": 1 } }));
+        assert!(!matches(&doc, &doc! { "scores": { "$gt": 100 } }));
+        // A missing field still satisfies no range operator.
+        let m = doc! { "other": 1 };
+        assert!(!matches(&m, &doc! { "scores": { "$gte": 0 } }));
+    }
+
+    #[test]
+    fn array_in_nin_all() {
+        let doc = doc! { "tags": ["a", "b"] };
+        assert!(matches(&doc, &doc! { "tags": { "$in": ["b", "c"] } }));
+        assert!(!matches(&doc, &doc! { "tags": { "$nin": ["b"] } }));
+        assert!(matches(&doc, &doc! { "tags": { "$all": ["a", "b"] } }));
+        assert!(!matches(&doc, &doc! { "tags": { "$all": ["a", "z"] } }));
+        // $all operands may be operator expressions.
+        assert!(matches(
+            &doc,
+            &doc! { "tags": { "$all": [{ "$eq": "a" }, { "$ne": "z" }] } }
+        ));
+        // Missing field: $all and $in never match; $nin matches.
+        let m = doc! { "other": 1 };
+        assert!(!matches(&m, &doc! { "tags": { "$all": ["a"] } }));
+        assert!(!matches(&m, &doc! { "tags": { "$in": ["a"] } }));
+        assert!(matches(&m, &doc! { "tags": { "$nin": ["a"] } }));
+    }
+
+    #[test]
+    fn array_of_documents_subfilter() {
+        let doc = doc! {
+            "items": [
+                doc! { "sku": "x", "q": 1 },
+                doc! { "sku": "y", "q": 5 },
+            ]
+        };
+        assert!(matches(&doc, &doc! { "items": { "sku": "y" } }));
+        assert!(!matches(&doc, &doc! { "items": { "sku": "z" } }));
+        assert!(matches(&doc, &doc! { "items": { "q": { "$gte": 5 } } }));
+    }
+
+    #[test]
+    fn validate_accepts_all() {
+        assert!(validate_filter(&doc! { "tags": { "$all": ["a"] } }).is_ok());
+    }
+
+    #[test]
+    fn group_by_array_elements() {
+        let docs = vec![
+            doc! { "tags": ["a", "b"] },
+            doc! { "tags": ["a"] },
+            doc! { "tags": [] },
+            doc! { "other": 1 },
+        ];
+        let rows = apply_group_agg(docs, "tags", &[AggFunc::Count]);
+        // a, b, and the Null group from the document missing the field;
+        // the empty-array document contributes nothing.
+        assert_eq!(rows.len(), 3);
+        let count_of = |tag: &str| {
+            rows.iter()
+                .find(|r| r.get("tags") == Some(&Bson::String(tag.into())))
+                .and_then(|r| r.get_i32("count").ok())
+        };
+        assert_eq!(count_of("a"), Some(2));
+        assert_eq!(count_of("b"), Some(1));
+        assert!(rows.iter().any(|r| r.get("tags") == Some(&Bson::Null)));
     }
 }

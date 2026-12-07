@@ -84,9 +84,24 @@ class IndexManager:
             val = doc.get(field)
             if val is None:
                 continue
-            if val not in idx:
-                idx[val] = {}
-            idx[val][_id] = None
+            if isinstance(val, (list, tuple)):
+                # MongoDB indexes array elements: one entry per element.
+                # Unhashable elements (dicts, nested arrays) are skipped —
+                # they are reachable through the scan path, whose filter
+                # evaluation is array-aware.  This also fixes the old crash
+                # on inserting an array into an indexed field.
+                for elem in val:
+                    try:
+                        hash(elem)
+                    except TypeError:
+                        continue
+                    idx.setdefault(elem, {})[_id] = None
+                continue
+            try:
+                hash(val)
+            except TypeError:
+                continue
+            idx.setdefault(val, {})[_id] = None
         
         # Text indexes
         for field in self._text_fields:
@@ -107,7 +122,24 @@ class IndexManager:
         # Regular field indexes
         for field, idx in self._indexes.items():
             val = doc.get(field)
-            if val is not None and val in idx:
+            if val is None:
+                continue
+            if isinstance(val, (list, tuple)):
+                for elem in val:
+                    try:
+                        hash(elem)
+                    except TypeError:
+                        continue
+                    if elem in idx:
+                        idx[elem].pop(_id, None)
+                        if not idx[elem]:
+                            del idx[elem]
+                continue
+            try:
+                hash(val)
+            except TypeError:
+                continue
+            if val in idx:
                 idx[val].pop(_id, None)
                 if not idx[val]:
                     del idx[val]
@@ -139,7 +171,13 @@ class IndexManager:
         idx = self._indexes.get(field)
         if idx is None:
             return None
-        ids = idx.get(value, {})
+        try:
+            ids = idx.get(value, {})
+        except TypeError:
+            # Unhashable operand (e.g. whole-array equality) — the index
+            # cannot key it; fall back to the scan path, which applies the
+            # array-aware equality.
+            return None
         return [self._documents[i] for i in ids if i in self._documents]
 
     def get_by_field_range(

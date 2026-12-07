@@ -798,18 +798,30 @@ impl IndexManager {
             Some(r) => r,
             None => { self.docs.push(None); (self.docs.len() - 1) as Row }
         };
-        for field in &self.regular_fields {
-            if let Ok(Some(val)) = raw.get(field) {
-                if let Some(key) = raw_bson_to_value(val) {
-                    let rank = value_rank(&key);
-                    let seen = self.max_rank.entry(field.clone()).or_insert(rank);
-                    if rank > *seen {
-                        *seen = rank;
+        for field in self.regular_fields.clone() {
+            if let Ok(Some(val)) = raw.get(&field) {
+                // MongoDB indexes array elements: an array value contributes
+                // one index entry per element (unhashable/nested-array
+                // elements are skipped — they are reachable through the scan
+                // path, whose filter evaluation is array-aware). Indexing
+                // elements is what keeps the index path honest now that
+                // filters match array elements: `{tags: "x"}` on an indexed
+                // `tags` must find `{tags: ["x", ...]}` through the same
+                // Exact lookup it uses for scalar values.
+                match val {
+                    RawBsonRef::Array(arr) => {
+                        for elem in arr {
+                            if let Ok(ev) = elem {
+                                if let Some(key) = raw_bson_to_value(ev) {
+                                    self.index_value(&field, key, row);
+                                }
+                            }
+                        }
                     }
-                    let map = self.regular.entry(field.clone()).or_default();
-                    match map.get_mut(&key) {
-                        Some(p) => p.insert(row),
-                        None => { map.insert(key, Postings::One(row)); }
+                    _ => {
+                        if let Some(key) = raw_bson_to_value(val) {
+                            self.index_value(&field, key, row);
+                        }
                     }
                 }
             }
@@ -841,6 +853,32 @@ impl IndexManager {
         self.by_id.insert(_id, row);
     }
 
+    /// Insert one index entry for `field`/`key` pointing at `row`, keeping
+    /// `max_rank` (the per-field highest type rank seen, which bounds the
+    /// range over-include check) up to date. Array elements go through here
+    /// too, so their ranks count.
+    fn index_value(&mut self, field: &str, key: Value, row: Row) {
+        let rank = value_rank(&key);
+        let seen = self.max_rank.entry(field.to_string()).or_insert(rank);
+        if rank > *seen {
+            *seen = rank;
+        }
+        let map = self.regular.entry(field.to_string()).or_default();
+        match map.get_mut(&key) {
+            Some(p) => p.insert(row),
+            None => { map.insert(key, Postings::One(row)); }
+        }
+    }
+
+    /// Remove one index entry for `field`/`key` pointing at `row`.
+    fn unindex_value(&mut self, field: &str, key: &Value, row: Row) {
+        if let Some(map) = self.regular.get_mut(field) {
+            if map.get_mut(key).is_some_and(|p| p.remove(row)) {
+                map.remove(key);
+            }
+        }
+    }
+
     /// Removes a document and returns its decoded content. Callers that
     /// only need the `_id` (most of them) never trigger this decode — see
     /// `contains`.
@@ -848,12 +886,21 @@ impl IndexManager {
         let row = self.by_id.remove(_id)?;
         let raw = Arc::unwrap_or_clone(self.docs[row as usize].take()?);
         self.free.push(row);
-        for field in &self.regular_fields {
-            if let Ok(Some(val)) = raw.get(field) {
-                if let Some(key) = raw_bson_to_value(val) {
-                    if let Some(map) = self.regular.get_mut(field) {
-                        if map.get_mut(&key).is_some_and(|p| p.remove(row)) {
-                            map.remove(&key);
+        for field in self.regular_fields.clone() {
+            if let Ok(Some(val)) = raw.get(&field) {
+                match val {
+                    RawBsonRef::Array(arr) => {
+                        for elem in arr {
+                            if let Ok(ev) = elem {
+                                if let Some(key) = raw_bson_to_value(ev) {
+                                    self.unindex_value(&field, &key, row);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(key) = raw_bson_to_value(val) {
+                            self.unindex_value(&field, &key, row);
                         }
                     }
                 }

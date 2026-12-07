@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use bson::Document;
-use moofile_core::Collection as RustCollection;
+use moofile_core::{Collection as RustCollection, UpdateSpec};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
@@ -303,7 +303,7 @@ impl NativeCollection {
     ///
     /// `aggs` is a list of `(func, field)` pairs, `field` being `None` for
     /// `count` — the same names `moofile_find_query` accepts.
-    #[pyo3(signature = (filter, skip=0, limit=None, sort=None, desc=false, group=None, aggs=None))]
+    #[pyo3(signature = (filter, skip=0, limit=None, sort=None, group=None, aggs=None))]
     #[allow(clippy::too_many_arguments)]
     fn find_raw(
         &self,
@@ -311,8 +311,7 @@ impl NativeCollection {
         filter: Option<&Bound<PyDict>>,
         skip: usize,
         limit: Option<usize>,
-        sort: Option<String>,
-        desc: bool,
+        sort: Option<Vec<(String, bool, Vec<String>)>>,
         group: Option<String>,
         aggs: Option<Vec<(String, Option<String>)>>,
     ) -> PyResult<PyObject> {
@@ -328,8 +327,11 @@ impl NativeCollection {
         if let Some(n) = limit {
             query = query.limit(n);
         }
-        if let Some(field) = sort {
-            query = query.sort(field, desc);
+        // Each sort key is `(field, descending, fallbacks)`; the adapter
+        // normalises every sort() call into this shape, so a single-key
+        // sort is a one-element list.
+        if let Some(keys) = sort {
+            query = query.sort_multi(keys);
         }
         if let Some(field) = group {
             let funcs = aggs
@@ -402,32 +404,66 @@ impl NativeCollection {
         })
     }
 
+    #[pyo3(signature = (where_clause, set=None, unset=None, inc=None, push=None, add_to_set=None, pull=None, upsert=false))]
     fn update_one(
         &self,
         where_clause: &Bound<PyDict>,
         set: Option<&Bound<PyDict>>,
         unset: Option<Vec<String>>,
         inc: Option<&Bound<PyDict>>,
+        push: Option<&Bound<PyDict>>,
+        add_to_set: Option<&Bound<PyDict>>,
+        pull: Option<&Bound<PyDict>>,
+        upsert: bool,
     ) -> PyResult<bool> {
         let w = py_document_via_pymongo(where_clause)?;
         let s = set.map(|d| py_document_via_pymongo(d)).transpose()?;
         let i = inc.map(|d| py_document_via_pymongo(d)).transpose()?;
-        self.inner.update_one(w, s, unset, i).map_err(|e| {
+        let p = push.map(|d| py_document_via_pymongo(d)).transpose()?;
+        let a = add_to_set.map(|d| py_document_via_pymongo(d)).transpose()?;
+        let pl = pull.map(|d| py_document_via_pymongo(d)).transpose()?;
+        let spec = UpdateSpec {
+            set: s.as_ref(),
+            unset: unset.as_ref(),
+            inc: i.as_ref(),
+            push: p.as_ref(),
+            add_to_set: a.as_ref(),
+            pull: pl.as_ref(),
+            upsert,
+        };
+        self.inner.update_one_spec(w, &spec).map_err(|e| {
             PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string())
         })
     }
 
+    #[pyo3(signature = (where_clause, set=None, unset=None, inc=None, push=None, add_to_set=None, pull=None, upsert=false))]
     fn update_many(
         &self,
         where_clause: &Bound<PyDict>,
         set: Option<&Bound<PyDict>>,
         unset: Option<Vec<String>>,
         inc: Option<&Bound<PyDict>>,
+        push: Option<&Bound<PyDict>>,
+        add_to_set: Option<&Bound<PyDict>>,
+        pull: Option<&Bound<PyDict>>,
+        upsert: bool,
     ) -> PyResult<usize> {
         let w = py_document_via_pymongo(where_clause)?;
         let s = set.map(|d| py_document_via_pymongo(d)).transpose()?;
         let i = inc.map(|d| py_document_via_pymongo(d)).transpose()?;
-        self.inner.update_many(w, s, unset, i).map_err(|e| {
+        let p = push.map(|d| py_document_via_pymongo(d)).transpose()?;
+        let a = add_to_set.map(|d| py_document_via_pymongo(d)).transpose()?;
+        let pl = pull.map(|d| py_document_via_pymongo(d)).transpose()?;
+        let spec = UpdateSpec {
+            set: s.as_ref(),
+            unset: unset.as_ref(),
+            inc: i.as_ref(),
+            push: p.as_ref(),
+            add_to_set: a.as_ref(),
+            pull: pl.as_ref(),
+            upsert,
+        };
+        self.inner.update_many_spec(w, &spec).map_err(|e| {
             PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string())
         })
     }

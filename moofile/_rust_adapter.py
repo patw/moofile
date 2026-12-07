@@ -7,7 +7,7 @@ Used by moofile/__init__.py when the native extension is available.
 import bson as _bson
 from typing import Optional
 
-from .query import apply_group_agg, sort_key
+from .query import apply_group_agg, normalize_sort_keys, sort_key, _sort_value
 
 _NativeCollection = None
 
@@ -70,6 +70,7 @@ def _map_errors(e):
         DuplicateKeyError,
         InvalidFilterError,
         InvalidIdError,
+        InvalidUpdateError,
         MooFileError,
         ReadOnlyError,
     )
@@ -86,6 +87,8 @@ def _map_errors(e):
         raise InvalidIdError(str(e)) from e
     if "invalid filter" in msg:
         raise InvalidFilterError(str(e)) from e
+    if "invalid update" in msg:
+        raise InvalidUpdateError(str(e)) from e
     if "corrupt record" in msg:
         raise CorruptRecordError(str(e)) from e
     if "binary field" in msg and "byte limit" in msg:
@@ -258,17 +261,21 @@ class Collection:
 
     # --- Update ---
 
-    def update_one(self, where, set=None, unset=None, inc=None):
+    def update_one(self, where, set=None, unset=None, inc=None, push=None,
+                   add_to_set=None, pull=None, upsert=False):
         _validate_filter(where)
         try:
-            return self._native.update_one(where, set, unset, inc)
+            return self._native.update_one(
+                where, set, unset, inc, push, add_to_set, pull, upsert)
         except RuntimeError as e:
             _map_errors(e)
 
-    def update_many(self, where, set=None, unset=None, inc=None):
+    def update_many(self, where, set=None, unset=None, inc=None, push=None,
+                    add_to_set=None, pull=None, upsert=False):
         _validate_filter(where)
         try:
-            return self._native.update_many(where, set, unset, inc)
+            return self._native.update_many(
+                where, set, unset, inc, push, add_to_set, pull, upsert)
         except RuntimeError as e:
             _map_errors(e)
 
@@ -383,16 +390,14 @@ class _NativeQuery:
     def __init__(self, native, filter_dict):
         self._native = native
         self._filter = filter_dict
-        self._sort_key = None
-        self._sort_desc = False
+        self._sort_keys = []
         self._skip_n = 0
         self._limit_n = None
         self._group_field = None
         self._agg_funcs = None
 
     def sort(self, field, descending=False):
-        self._sort_key = field
-        self._sort_desc = descending
+        self._sort_keys = normalize_sort_keys(field, descending)
         return self
 
     def skip(self, n):
@@ -448,7 +453,7 @@ class _NativeQuery:
             if native:
                 raw_docs = self._native.find_raw(
                     self._filter, self._skip_n, self._limit_n,
-                    self._sort_key, self._sort_desc, self._group_field, aggs,
+                    self._sort_keys or None, self._group_field, aggs,
                 )
                 return [_decode_native_document(raw) for raw in raw_docs]
             raw_docs = self._native.find_raw(self._filter)
@@ -459,8 +464,11 @@ class _NativeQuery:
         if self._group_field is not None:
             results = apply_group_agg(results, self._group_field, self._agg_funcs)
 
-        if self._sort_key is not None:
-            results.sort(key=lambda d: sort_key(d.get(self._sort_key)), reverse=self._sort_desc)
+        for field, desc, fallbacks in reversed(self._sort_keys):
+            results.sort(
+                key=lambda d, f=field, fb=fallbacks: sort_key(_sort_value(d, f, fb)),
+                reverse=desc,
+            )
 
         if self._skip_n:
             results = results[self._skip_n:]
@@ -484,7 +492,7 @@ class _NativeQuery:
     def count(self) -> int:
         if (
             self._group_field is None
-            and self._sort_key is None
+            and not self._sort_keys
             and self._skip_n == 0
             and self._limit_n is None
         ):

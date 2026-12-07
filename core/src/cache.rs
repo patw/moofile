@@ -43,7 +43,10 @@ use crate::text::TextIndex;
 ///   4 -> 5: indexes refer to documents by row; documents are no longer
 ///           stored (they are read back from the data file).
 ///   5 -> 6: vector matrices keep int8 and packed-bit vectors quantised.
-const CACHE_VERSION: u32 = 6;
+///   6 -> 7: array values in indexed fields now contribute one index entry
+///           per element (MongoDB semantics); an older cache would be
+///           structurally valid but silently miss array-element matches.
+const CACHE_VERSION: u32 = 7;
 
 /// Magic bytes at the start of every cache file, so we can quickly reject
 /// non-cache files (e.g. a pickle written by the Python implementation).

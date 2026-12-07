@@ -41,6 +41,14 @@ class InvalidFilterError(MooFileError, ValueError):
     """
 
 
+class InvalidUpdateError(MooFileError, ValueError):
+    """Raised when an update operator cannot be applied as given.
+
+    For example ``$push`` on a field that exists and is not an array, as in
+    MongoDB.  Subclasses ValueError so ``except ValueError`` still catches it.
+    """
+
+
 class CorruptRecordError(MooFileError):
     """Raised when a record in the data file cannot be decoded.
 

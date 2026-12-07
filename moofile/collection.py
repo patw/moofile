@@ -14,10 +14,13 @@ from .errors import (
     CorruptRecordError,
     DocumentNotFoundError,
     DuplicateKeyError,
+    InvalidUpdateError,
     ReadOnlyError,
 )
 from .index import IndexManager
+from .operators import values_equal
 from .query import Query, copy_doc, matches, validate_filter
+from .query import _element_matches_query
 from .storage import (
     RECORD_LIVE,
     RECORD_REPLACEMENT,
@@ -36,7 +39,10 @@ from .storage import (
 #: change shape, so stale caches are rejected instead of misread.
 #:   1 -> 2: posting lists changed from list to insertion-ordered dict
 #:   2 -> 3: the fingerprint gained the data file's (dev, ino)
-_CACHE_VERSION = 3
+#:   3 -> 4: array values in indexed fields now contribute one index entry
+#:           per element (MongoDB semantics); an older cache would be
+#:           structurally valid but silently miss array-element matches.
+_CACHE_VERSION = 4
 
 
 def _generate_id() -> str:
@@ -334,30 +340,54 @@ class Collection:
         set: dict = None,
         unset: list = None,
         inc: dict = None,
+        push: dict = None,
+        add_to_set: dict = None,
+        pull: dict = None,
+        upsert: bool = False,
     ) -> bool:
         """
         Update the first document matching *where*.
 
         Operators:
-            set   – dict of field→value to set
-            unset – list of field names to remove
-            inc   – dict of field→delta to increment
+            set         – dict of field→value to set
+            unset       – list of field names to remove
+            inc         – dict of field→delta to increment
+            push        – dict of field→value to append as one array element
+            add_to_set  – dict of field→value to append only if not present
+            pull        – dict of field→operand; removes every array element
+                          matching the operand (scalar by equality, document
+                          as a per-element condition)
 
-        Returns True if a document was updated.
-        Raises DocumentNotFoundError if no document matches.
+        With *upsert*, a filter that matches nothing inserts a document
+        seeded from the filter's equality conditions plus the operators —
+        one atomic call instead of find-then-insert-else-update.
+
+        Returns True if a document was updated (or inserted by upsert).
+        Raises DocumentNotFoundError if no document matches and upsert is
+        not set.  Raises InvalidUpdateError if an array operator is applied
+        to an existing non-array field, as in MongoDB.
         """
         self._require_write()
         where = _prepare_filter(where)
         if self._batch is not None:
-            return self._batch.update_one(where, set, unset, inc)
+            return self._batch.update_one(where, set, unset, inc, push, add_to_set, pull, upsert)
         # Match and write under a single lock hold, so the document we picked
         # is still the one we update.
         with self._with_write_lock():
             docs = self._get_docs(where)
             if not docs:
-                raise DocumentNotFoundError(f"No document matches: {where!r}")
+                if not upsert:
+                    raise DocumentNotFoundError(f"No document matches: {where!r}")
+                new_doc = _apply_update(_seed_doc(where), set, unset, inc, push, add_to_set, pull)
+                if self._index_manager.get(new_doc["_id"]) is not None:
+                    raise DuplicateKeyError(f"Duplicate _id: {new_doc['_id']!r}")
+                self._storage.append(RECORD_LIVE, new_doc)
+                self._index_manager.add(new_doc)
+                self._total_records += 1
+                self._dirty = True
+                return True
             old_doc = docs[0]
-            new_doc = _apply_update(old_doc, set, unset, inc)
+            new_doc = _apply_update(old_doc, set, unset, inc, push, add_to_set, pull)
             self._storage.append(RECORD_REPLACEMENT, new_doc)
             self._index_manager.remove(old_doc["_id"])
             self._index_manager.add(new_doc)
@@ -371,21 +401,37 @@ class Collection:
         set: dict = None,
         unset: list = None,
         inc: dict = None,
+        push: dict = None,
+        add_to_set: dict = None,
+        pull: dict = None,
+        upsert: bool = False,
     ) -> int:
         """
         Update all documents matching *where*.
+
+        With *upsert* and no matches, inserts exactly one document (as
+        MongoDB's update_many upsert does) and returns 1.  See update_one
+        for the operator dictionary.
 
         Returns the count of updated documents.
         """
         self._require_write()
         where = _prepare_filter(where)
         if self._batch is not None:
-            return self._batch.update_many(where, set, unset, inc)
+            return self._batch.update_many(where, set, unset, inc, push, add_to_set, pull, upsert)
         count = 0
         with self._with_write_lock():
             docs = self._get_docs(where)
+            if not docs and upsert:
+                new_doc = _apply_update(_seed_doc(where), set, unset, inc, push, add_to_set, pull)
+                if self._index_manager.get(new_doc["_id"]) is not None:
+                    raise DuplicateKeyError(f"Duplicate _id: {new_doc['_id']!r}")
+                self._storage.append(RECORD_LIVE, new_doc)
+                self._index_manager.add(new_doc)
+                self._total_records += 1
+                count = 1
             for old_doc in docs:
-                new_doc = _apply_update(old_doc, set, unset, inc)
+                new_doc = _apply_update(old_doc, set, unset, inc, push, add_to_set, pull)
                 self._storage.append(RECORD_REPLACEMENT, new_doc)
                 self._index_manager.remove(old_doc["_id"])
                 self._index_manager.add(new_doc)
@@ -1204,12 +1250,23 @@ class BatchContext:
         set: dict = None,
         unset: list = None,
         inc: dict = None,
+        push: dict = None,
+        add_to_set: dict = None,
+        pull: dict = None,
+        upsert: bool = False,
     ) -> bool:
         docs = self._get_docs(where)
         if not docs:
-            raise DocumentNotFoundError(f"No document matches: {where!r}")
+            if not upsert:
+                raise DocumentNotFoundError(f"No document matches: {where!r}")
+            new_doc = _apply_update(_seed_doc(where), set, unset, inc, push, add_to_set, pull)
+            self._records.append((RECORD_LIVE, new_doc))
+            self._index_ops.append(("add", new_doc))
+            self._overlay[new_doc["_id"]] = new_doc
+            self._count += 1
+            return True
         old_doc = docs[0]
-        new_doc = _apply_update(old_doc, set, unset, inc)
+        new_doc = _apply_update(old_doc, set, unset, inc, push, add_to_set, pull)
         self._records.append((RECORD_REPLACEMENT, new_doc))
         self._index_ops.append(("remove", old_doc["_id"]))
         self._index_ops.append(("add", new_doc))
@@ -1223,11 +1280,22 @@ class BatchContext:
         set: dict = None,
         unset: list = None,
         inc: dict = None,
+        push: dict = None,
+        add_to_set: dict = None,
+        pull: dict = None,
+        upsert: bool = False,
     ) -> int:
         docs = self._get_docs(where)
         count = 0
+        if not docs and upsert:
+            new_doc = _apply_update(_seed_doc(where), set, unset, inc, push, add_to_set, pull)
+            self._records.append((RECORD_LIVE, new_doc))
+            self._index_ops.append(("add", new_doc))
+            self._overlay[new_doc["_id"]] = new_doc
+            self._count += 1
+            count += 1
         for old_doc in docs:
-            new_doc = _apply_update(old_doc, set, unset, inc)
+            new_doc = _apply_update(old_doc, set, unset, inc, push, add_to_set, pull)
             self._records.append((RECORD_REPLACEMENT, new_doc))
             self._index_ops.append(("remove", old_doc["_id"]))
             self._index_ops.append(("add", new_doc))
@@ -1311,8 +1379,18 @@ def _apply_update(
     set_dict: dict | None,
     unset_list: list | None,
     inc_dict: dict | None,
+    push: dict | None = None,
+    add_to_set: dict | None = None,
+    pull: dict | None = None,
 ) -> dict:
-    """Apply $set / $unset / $inc operators to a copy of *doc*."""
+    """Apply $set / $unset / $inc / $push / $addToSet / $pull to a copy of *doc*.
+
+    Mirrors ``apply_update`` in core/src/lib.rs: array operators create a
+    missing field as an array, append one element per value, and raise
+    InvalidUpdateError on an existing non-array field; $addToSet skips
+    values already present; $pull removes every element matching its
+    operand (scalar by equality, document as a per-element condition).
+    """
     new_doc = copy_doc(doc)
     if set_dict:
         new_doc.update(set_dict)
@@ -1322,4 +1400,61 @@ def _apply_update(
     if inc_dict:
         for field, delta in inc_dict.items():
             new_doc[field] = new_doc.get(field, 0) + delta
+    if push:
+        for field, value in push.items():
+            _push_value(new_doc, field, value, add_to_set=False, op_name="push")
+    if add_to_set:
+        for field, value in add_to_set.items():
+            _push_value(new_doc, field, value, add_to_set=True, op_name="addToSet")
+    if pull:
+        for field, operand in pull.items():
+            _pull_value(new_doc, field, operand)
     return _normalize(new_doc)
+
+
+def _push_value(doc: dict, field: str, value, add_to_set: bool, op_name: str) -> None:
+    current = doc.get(field)
+    if current is None and field not in doc:
+        doc[field] = [value]
+        return
+    if isinstance(current, list):
+        if add_to_set and any(values_equal(e, value) for e in current):
+            return
+        current.append(value)
+        return
+    raise InvalidUpdateError(
+        f"cannot apply ${op_name} to field '{field}': not an array"
+    )
+
+
+def _pull_value(doc: dict, field: str, operand) -> None:
+    if field not in doc:
+        return
+    current = doc.get(field)
+    if not isinstance(current, list):
+        raise InvalidUpdateError(
+            f"cannot apply $pull to field '{field}': not an array"
+        )
+    current[:] = [e for e in current if not _element_matches_query(e, operand)]
+
+
+def _seed_doc(where: dict) -> dict:
+    """Build the document an upsert inserts: seeded from the filter's
+    equality conditions (bare values and ``$eq``; ``$and``/``$or`` and
+    range/``$in`` conditions seed nothing, as in MongoDB), an ``_id`` from
+    the filter when it carries a string one, otherwise generated.
+
+    Mirrors ``seed_and_apply`` in core/src/lib.rs."""
+    seed: dict = {}
+    for k, v in where.items():
+        if k.startswith("$"):
+            continue
+        if isinstance(v, dict) and any(kk.startswith("$") for kk in v):
+            if "$eq" in v:
+                seed[k] = v["$eq"]
+        else:
+            seed[k] = v
+    if "_id" not in seed:
+        seed["_id"] = _generate_id()
+    _check_id(seed["_id"])
+    return seed

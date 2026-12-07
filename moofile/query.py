@@ -1,11 +1,11 @@
 """Query builder and filter evaluation."""
 
-from .operators import apply_op
+from .operators import apply_op, eq_matches, in_matches, values_equal
 
 # Field-level operators understood by matches().  Kept in sync with
 # FIELD_OPERATORS in core/src/query.rs.
 _FIELD_OPERATORS = frozenset({
-    "$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$elemMatch",
+    "$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$all", "$exists", "$elemMatch",
 })
 
 
@@ -174,6 +174,10 @@ def matches(doc: dict, filter_dict: dict) -> bool:
 
         if isinstance(value, dict) and any(k.startswith("$") for k in value):
             # Operator expression: {"field": {"$gt": 5, ...}}
+            # `present` distinguishes a missing field from an explicit None,
+            # which $in/$nin need (a missing field never matches $in), as in
+            # the Rust core.
+            present = key in doc
             for op, op_val in value.items():
 
                 if op == "$exists":
@@ -181,9 +185,26 @@ def matches(doc: dict, filter_dict: dict) -> bool:
                         return False
 
                 elif op == "$elemMatch":
-                    if not isinstance(field_value, list):
+                    if not isinstance(field_value, (list, tuple)):
                         return False
                     if not any(_elem_matches(elem, op_val) for elem in field_value):
+                        return False
+
+                elif op == "$all":
+                    if not isinstance(op_val, (list, tuple)):
+                        return False
+                    if not isinstance(field_value, (list, tuple)):
+                        return False
+                    for q in op_val:
+                        if not any(_element_matches_query(e, q) for e in field_value):
+                            return False
+
+                elif op == "$in":
+                    if not in_matches(present, field_value, op_val):
+                        return False
+
+                elif op == "$nin":
+                    if in_matches(present, field_value, op_val):
                         return False
 
                 else:
@@ -191,9 +212,75 @@ def matches(doc: dict, filter_dict: dict) -> bool:
                         return False
         else:
             # Implicit $eq
-            if field_value != value:
+            if not _bare_condition_matches(field_value, value):
                 return False
 
+    return True
+
+
+def _is_operator_doc(value) -> bool:
+    return isinstance(value, dict) and any(k.startswith("$") for k in value)
+
+
+def _bare_condition_matches(field_value, condition) -> bool:
+    """MongoDB's array semantics for a bare (non-operator) condition: an
+    array field matches when the array itself equals the condition, or when
+    any element matches — scalar elements by equality, document elements by
+    sub-filter."""
+    if isinstance(field_value, (list, tuple)):
+        if values_equal(field_value, condition):
+            return True
+        return any(_element_satisfies(e, condition) for e in field_value)
+    return eq_matches(field_value, condition)
+
+
+def _element_satisfies(elem, condition) -> bool:
+    """Does a single array element satisfy a bare condition?"""
+    if isinstance(condition, dict) and not _is_operator_doc(condition):
+        if isinstance(elem, dict):
+            return matches(elem, condition)
+        return False
+    return values_equal(elem, condition)
+
+
+def _element_matches_query(elem, q) -> bool:
+    """Does a single array element satisfy a `$all`/`$pull` operand?
+    Operands may be scalars, sub-filter documents, or operator expressions."""
+    if isinstance(q, dict) and _is_operator_doc(q):
+        return _ops_match_value(elem, q)
+    return _element_satisfies(elem, q)
+
+
+def _ops_match_value(value, ops) -> bool:
+    """Evaluate an operator document against a single value (array element).
+
+    Mirrors the field-operator branch of matches() for one value; used for
+    `$all` operands and (via the Rust core's shared grammar) `$pull`.
+    """
+    for op, op_val in ops.items():
+        if op == "$exists":
+            if bool(op_val) != (value is not None):
+                return False
+        elif op == "$elemMatch":
+            if not isinstance(value, (list, tuple)):
+                return False
+            if not any(_elem_matches(e, op_val) for e in value):
+                return False
+        elif op == "$all":
+            if not isinstance(op_val, (list, tuple)) or not isinstance(value, (list, tuple)):
+                return False
+            for q in op_val:
+                if not any(_element_matches_query(e, q) for e in value):
+                    return False
+        elif op == "$in":
+            if not in_matches(True, value, op_val):
+                return False
+        elif op == "$nin":
+            if in_matches(True, value, op_val):
+                return False
+        else:
+            if not apply_op(op, value, op_val):
+                return False
     return True
 
 
@@ -225,8 +312,7 @@ class Query:
     def __init__(self, collection, filter_dict: dict) -> None:
         self._collection = collection
         self._filter = filter_dict
-        self._sort_key: str | None = None
-        self._sort_desc: bool = False
+        self._sort_keys: list = []
         self._skip_n: int = 0
         self._limit_n: int | None = None
         self._group_field: str | None = None
@@ -234,11 +320,21 @@ class Query:
 
     # --- Builder methods (each returns a new Query) ---
 
-    def sort(self, field: str, descending: bool = False) -> "Query":
-        """Sort results by field."""
+    def sort(self, field, descending: bool = False) -> "Query":
+        """Sort results.
+
+        *field* may be a field name (single key, *descending* gives the
+        direction), a ``(field, descending)`` pair, a
+        ``(field, descending, fallbacks)`` triple, or a list of any of
+        those (most-significant key first).  A key's *fallbacks* are tried
+        in order when the field is missing or null — the sort value is the
+        first present, non-null field of the chain, so "order by modified,
+        falling back to created" stays store-side and skip/limit remain a
+        true top-N.  A chain that is entirely missing sorts as null
+        (MongoDB's type rank: first ascending, last descending).
+        """
         q = self._clone()
-        q._sort_key = field
-        q._sort_desc = descending
+        q._sort_keys = normalize_sort_keys(field, descending)
         return q
 
     def skip(self, n: int) -> "Query":
@@ -337,7 +433,7 @@ class Query:
         # Fast path: skip execution pipeline when no transformations
         if (
             self._group_field is None
-            and self._sort_key is None
+            and not self._sort_keys
             and self._skip_n == 0
             and self._limit_n is None
         ):
@@ -358,8 +454,7 @@ class Query:
 
     def _clone(self) -> "Query":
         q = Query(self._collection, self._filter)
-        q._sort_key = self._sort_key
-        q._sort_desc = self._sort_desc
+        q._sort_keys = list(self._sort_keys)
         q._skip_n = self._skip_n
         q._limit_n = self._limit_n
         q._group_field = self._group_field
@@ -375,12 +470,14 @@ class Query:
         if self._group_field is not None:
             docs = self._apply_group_agg(docs)
 
-        # 3. Sort
-        if self._sort_key is not None:
+        # 3. Sort — one stable pass per key, least-significant first, so
+        # mixed directions and per-key fallback chains work with C-level
+        # comparisons (a stability guarantee Python's sort makes).
+        for field, desc, fallbacks in reversed(self._sort_keys):
             docs = sorted(
                 docs,
-                key=lambda d: sort_key(d.get(self._sort_key)),
-                reverse=self._sort_desc,
+                key=lambda d, f=field, fb=fallbacks: sort_key(_sort_value(d, f, fb)),
+                reverse=desc,
             )
 
         # 4. Skip
@@ -398,20 +495,75 @@ class Query:
         return apply_group_agg(docs, self._group_field, self._agg_funcs)
 
 
+def normalize_sort_keys(field, descending: bool = False) -> list:
+    """Normalise a sort spec into a list of ``(field, desc, fallbacks)``.
+
+    Accepted shapes: a field name (``"ts"``), a pair
+    (``("ts", True)``), a triple with fallbacks
+    (``("modified_at", True, ["updated_at", "created_at"])``), or a list of
+    any of those.  Mirrors the adapter's normalisation so both backends see
+    the same key list.
+    """
+    def one(k):
+        if isinstance(k, str):
+            return (k, bool(descending), [])
+        if isinstance(k, (tuple, list)):
+            if len(k) == 2:
+                f, d = k
+                return (f, bool(d), [])
+            if len(k) == 3:
+                f, d, fb = k
+                return (f, bool(d), list(fb))
+        raise TypeError(f"invalid sort key: {k!r}")
+
+    if isinstance(field, str):
+        return [one(field)]
+    if isinstance(field, (tuple, list)):
+        # A single (field, desc[, fallbacks]) pair, or a list of keys.
+        if (
+            len(field) >= 2
+            and isinstance(field[0], str)
+            and (len(field) == 2 or isinstance(field[1], bool))
+        ):
+            return [one(field)]
+        return [one(k) for k in field]
+    raise TypeError(f"invalid sort spec: {field!r}")
+
+
+def _sort_value(doc: dict, field: str, fallbacks) :
+    """The sort value of one document for one key: the first field of the
+    key's fallback chain that is present and not None.  None (whole chain
+    missing) sorts as null, as a missing field always did."""
+    for f in (field, *(fallbacks or ())):
+        if f in doc and doc[f] is not None:
+            return doc[f]
+    return None
+
+
 def apply_group_agg(docs: list, group_field: str, agg_funcs) -> list:
     """Group *docs* on *group_field* and compute *agg_funcs* per group.
 
     Groups come out in first-seen order, each row carrying the first-seen
-    value of the group field.
+    value of the group field.  A field holding an array groups by each
+    element — MongoDB's auto-$unwind behaviour, so a tag-frequency count is
+    ``group("tags")`` instead of a loop over every whole document.  An empty
+    array contributes no groups (as $unwind drops the document); an element
+    repeated within one document contributes once per occurrence, matching
+    what a caller's own loop would count.
     """
     groups: dict = {}
     for doc in docs:
         value = doc.get(group_field)
-        entry = groups.get(group_key(value))
-        if entry is None:
-            groups[group_key(value)] = (value, [doc])
+        if isinstance(value, (list, tuple)):
+            entries = [(group_key(v), v) for v in value]
         else:
-            entry[1].append(doc)
+            entries = [(group_key(value), value)]
+        for key, elem in entries:
+            entry = groups.get(key)
+            if entry is None:
+                groups[key] = (elem, [doc])
+            else:
+                entry[1].append(doc)
 
     result = []
     for value, group_docs in groups.values():
