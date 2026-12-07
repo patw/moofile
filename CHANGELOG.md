@@ -1,6 +1,57 @@
 # Changelog
 
-## Unreleased
+## v1.4.0 (2026-12-06)
+
+### Upgrading: behaviour changes
+
+Three of these change what a query returns. None of them is a silent change of
+policy — each replaces a wrong answer with the right one — but a caller who has
+coded around a wrong answer will see it change.
+
+- **Numbers compare by value in every filter operator.** `$eq`, `$ne`, `$in`,
+  `$nin` and the boundary of `$gte`/`$lte` compared BSON *structurally* while
+  `$gt`/`$lt` compared by value, and the indexes keyed by enum variant. On a
+  field stored as `Int32(1700000000)`, `{"ts": 1700000000.0}` matched nothing
+  and `{"ts": {"$gte": 1700000000.0}}` dropped the boundary document. A query
+  that relied on one numeric type *not* matching a different numeric type now
+  matches. `sort()` and `$gt`/`$lt` already contradicted that, and the
+  pure-Python backend never had it — the two backends disagreed in both
+  directions.
+- **A lower-bounded range no longer returns rows of another type.** `Value`'s
+  order is total over type ranks, so the index range `[I32(1), ∞)` walked on
+  into the strings, and a pure range was reported `IndexResult::Exact` — which
+  the caller never re-checks. An indexed `{"a": {"$gte": 1}}` returned a
+  string row that a full scan correctly excluded: **adding an index changed the
+  answer.**
+- **`Decimal128` is a numeric type.** It was ranked above every other type for
+  sorting and treated as incomparable for filtering — two answers to one
+  question about one type. It now compares by value against integers and
+  doubles, so a column mixing `Decimal128("-3.25")` and `Int32(-3)` sorts
+  `-3.25` first rather than putting every decimal last.
+
+Booleans are untouched: the pure-Python backend treats `True` as `1` and the
+Rust core does not. That disagreement is real, separate, and **not** addressed
+here.
+
+### Additive, no upgrade action
+
+- `Collection::needs_compaction()` / `needs_compaction_at()` — advisory
+  compaction, ratio-triggered. Nothing compacts on a caller's behalf.
+- `Collection::trim()` — hand freed arenas back to the OS.
+- `EmbeddingEngine::shared()` — the process-wide engine cache.
+- `DEFAULT_COMPACT_DEAD_RATIO`.
+
+### Memory
+
+- Bulk frees (`delete_many`, `update_many`, `compact`, `reindex`, `reembed`)
+  hand their arenas back. Measured 92% reclaimed on a 120k-document corpus.
+- The cache snapshot is streamed and written from borrowed references: a 398 MB
+  peak over steady state became 4 MB, and the write is twice as fast. The
+  format is byte-identical, verified by SHA-256 on a real 208 MB cache.
+- The embedding engine is shared across collections instead of loaded per
+  collection: a second handle on the same collection no longer duplicates the
+  ONNX session (42 MB measured).
+
 
 ### Compaction: ask, instead of counting deletes
 
