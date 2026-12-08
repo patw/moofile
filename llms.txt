@@ -64,6 +64,11 @@ Collection(path, indexes=None, vector_indexes=None, text_indexes=None,
   `~/.cache/moofile/models/`). See §7.
 - Context manager: `with Collection(...) as db:` → calls `close()`.
 - Declaring more indexes later is free: just reopen with the new list (they merge into `.meta`).
+- **What an index serves:** equality and range predicates on the indexed field, and `sort()`
+  on it. It does **not** accelerate `$exists` — measured on a 118 MB / 314 k-document store,
+  `find({"seq": {"$exists": True}}).sort("seq").limit(1)` cost 1,090 ms with and without the
+  index, while the equivalent `{"seq": {"$gte": 0}}` on the same index cost 44 ms (25×).
+  When a presence test is on the hot path, express it as a range over the indexed field.
 
 ### CRUD
 
