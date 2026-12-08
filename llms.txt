@@ -114,8 +114,9 @@ db.find({}).totals(sum("cost"), count())                        # group(None): o
 
 Grouped rows carry **each key's value under its own field name** (a compound group is not a
 nested `_id` document, so rows still sort and pivot normally). A key holding an array groups by
-each element — MongoDB's auto-`$unwind` — and several keys combine as a cartesian product: a
-document with `tags: ["a","b"]` grouped by `["date", "tags"]` contributes two rows.
+each element — a deliberate deviation from MongoDB, whose `$group` keys on the whole array and
+needs `$unwind` first — and several keys combine as a cartesian product: a document with
+`tags: ["a","b"]` grouped by `["date", "tags"]` contributes two rows.
 
 Every stage runs in the Rust core, whichever binding calls it (the Python adapter used to slice,
 sort and group in Python, after decoding every match). The pure-Python backend reproduces the

@@ -678,10 +678,12 @@ def apply_group_agg(docs: list, group_spec, agg_funcs) -> list:
     Groups come out in first-seen order, each row carrying every key's value
     under its own field name.
 
-    A key holding an array groups by each element — MongoDB's auto-$unwind
-    behaviour, so a tag-frequency count is ``group("tags")`` instead of a loop
-    over every whole document.  An empty array contributes no groups (as
-    $unwind drops the document); an element repeated within one document
+    A key holding an array groups by each element — a deliberate deviation
+    from MongoDB, where ``$group`` keys on the whole array and counting per
+    element needs an ``$unwind`` stage moofile does not have — so a
+    tag-frequency count is ``group("tags")`` instead of a loop over every
+    whole document.  An empty array contributes no groups (as $unwind would
+    drop the document); an element repeated within one document
     contributes once per occurrence, matching what a caller's own loop would
     count.  With several keys the element choices combine as a cartesian
     product, so ``group(["date", "tags"])`` yields one row per (date, tag).

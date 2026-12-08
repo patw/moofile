@@ -428,7 +428,8 @@ db.find({}).totals(sum("revenue"), count())                    # one row, no key
 `totals(*funcs)` is `group(None).agg(*funcs)` — `$group: {_id: null}` — for lifetime figures
 without fetching every document. A compound row carries each key under its own field name (not a
 nested `_id` document), so `sort()` works on it like any other row. A key holding an array groups
-by each element (MongoDB's auto-`$unwind`), and several keys combine as a cartesian product.
+by each element — a deliberate deviation from MongoDB's `$group`, which keys on the whole array and
+needs an `$unwind` stage first — and several keys combine as a cartesian product.
 
 **Aggregation functions:**
 

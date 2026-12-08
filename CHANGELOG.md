@@ -8,19 +8,55 @@ BotTalk's `database.py`/`analytics.py`, openai-proxy's
 `reporting.py`/`usage_tracker.py` — and the aggregation shapes are the ones
 those two files actually need, not a speculative pipeline.
 
-### Upgrading: one behaviour change
+### Upgrading: behaviour changes
 
-- **`group("tags")`-style grouping now yields one group per array element.**
-  It previously keyed on the whole array value, so `["a","b"]` was its own
-  group. This is MongoDB's `$group` auto-`$unwind`, and it is what a
-  tag-frequency count means; a caller that wanted whole-array groups must
-  store the joined string. Missing/null fields still group under null, and an
-  empty array still contributes no group.
-- **Array-valued indexed fields are now indexed per element.** Correctness
-  fix (the exact-match path could miss, and the pure-Python insert crashed),
-  but it changes index contents, so both cache versions were bumped — an old
-  `.bson.cache` is rebuilt on first open (Rust 6→7, Python 3→4). No data file
-  format change.
+1.3.x, 1.4.x and 1.5.x will keep being published for a while, so an
+application that is affected here can pin the release it was built against and
+move when it is ready. Every change below moves towards MongoDB's answer; the
+old answer is the one we would now call the bug. Results were measured by
+running the same queries against 1.4.1 and 1.5.0.
+
+**Array-valued fields match per element (multikey), as MongoDB does.** On a
+document set where `a` has `["x","y"]`, `b` has `["x"]`, `c` has `[]`, `d` has
+no `tags` and `e` has the string `"x"`:
+
+| Query | 1.4.x | 1.5.x |
+|---|---|---|
+| `{"tags": "x"}` | `e` | `a, b, e` |
+| `{"tags": {"$in": ["y"]}}` | *(nothing)* | `a` |
+| `{"tags": {"$ne": "x"}}` | `a, b, c, d` | `c, d` |
+| `{"tags": {"$nin": ["x"]}}` | `a, b, c, d` | `c, d` |
+
+Both backends and the indexed and unindexed paths now agree on these; 1.4.x
+agreed with itself but disagreed with MongoDB. `$elemMatch` was and remains
+the explicit spelling. `$all` is new (1.4.x rejected it).
+
+**`group("tags")` yields one group per array element.** This is a deliberate
+deviation from MongoDB, not a parity fix — `$group` keys on the whole array
+value and needs an `$unwind` stage first, and moofile has no `$unwind`. Doing
+it inside `group()` is what makes a tag-frequency count a one-liner. A caller
+that wants whole-array groups can join the values into a string, or keep a
+separate field.
+
+**`group(None)` now means `$group: {_id: null}`** — one row of aggregates.
+Previously it was indistinguishable from "not grouped" and returned every
+document. Code that passed a maybe-`None` field name and relied on the old
+meaning will now get one aggregate row instead.
+
+**`$inc` on an integer field returns an integer.** The Rust core returned a
+`Double` for `int + int`; the pure-Python backend always returned an `Int` and
+MongoDB keeps the field's integer type. Both backends now return `Int`, which
+also closes a backend divergence.
+
+**Array-valued indexed fields are indexed per element.** Correctness fix (the
+exact-match path could miss, and the pure-Python insert crashed on an array in
+an indexed field). Index *contents* change, so both cache versions were bumped
+— an old `.bson.cache` is rebuilt on first open (Rust 6→7, Python 3→4). No
+data-file format change.
+
+Nothing else changes: `$elemMatch`, whole-array equality, `$exists`, sort
+order, `count`, `collect`, `first`/`last` and every `$gt`/`$lt` path return the
+same answers as 1.4.x.
 
 ### Added — grouping
 

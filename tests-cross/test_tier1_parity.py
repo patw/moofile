@@ -319,7 +319,8 @@ def test_array_operators_in_batch(make_collection):
 
 
 # ---------------------------------------------------------------------------
-# Group by array elements (auto-$unwind)
+# Group by array elements (deliberate deviation from $group, which keys on
+# the whole array; moofile has no $unwind stage)
 # ---------------------------------------------------------------------------
 
 def test_group_by_array_elements(make_collection):

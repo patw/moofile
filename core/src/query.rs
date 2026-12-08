@@ -1419,7 +1419,9 @@ fn compare_by_keys(
 /// Compute aggregates per group.
 ///
 /// A group key whose resolved value is an array contributes one group per
-/// element (MongoDB's `$group` auto-`$unwind`). With several keys the elements
+/// element. **This is a deliberate deviation from MongoDB**, where `$group`
+/// keys on the whole array and per-element counting needs an `$unwind` stage
+/// first; moofile has no `$unwind`, so `group()` does it for you. With several keys the elements
 /// combine as a cartesian product, so `group_multi([date, tags])` yields one
 /// row per `(date, tag)` pair. An empty array contributes no groups, as
 /// `$unwind` drops the document; keys are resolved before unwinding, so a
@@ -1449,10 +1451,11 @@ fn apply_group_agg(
     let mut index: std::collections::HashMap<Vec<String>, usize> = std::collections::HashMap::new();
     let mut groups: Vec<(Vec<Bson>, Vec<Document>)> = Vec::new();
 
-    // MongoDB's `$group` on an array field groups by each element (the
-    // auto-$unwind behaviour), so `group("tags")` over a collection of
-    // tagged documents is a tag frequency count instead of a Python loop
-    // over every whole document. An element repeated within one document
+    // An array-valued key contributes one group per element — a deliberate
+    // deviation from `$group`, which would key on the whole array and need an
+    // `$unwind` stage moofile does not have. So `group("tags")` over a
+    // collection of tagged documents is a tag frequency count instead of a
+    // Python loop over every whole document. An element repeated within one document
     // contributes to its group once per occurrence, matching the per-element
     // counting a caller's own loop would do. Missing/null fields still group
     // under `Bson::Null` as before.
