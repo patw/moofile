@@ -1,5 +1,113 @@
 # Changelog
 
+## v1.5.0 (2026-12-08)
+
+The MongoDB-parity work, in one release: Tier 1 (write/query ergonomics) and
+Tier 2 (aggregation). Both tiers were developed against the real consumers —
+BotTalk's `database.py`/`analytics.py`, openai-proxy's
+`reporting.py`/`usage_tracker.py` — and the aggregation shapes are the ones
+those two files actually need, not a speculative pipeline.
+
+### Upgrading: one behaviour change
+
+- **`group("tags")`-style grouping now yields one group per array element.**
+  It previously keyed on the whole array value, so `["a","b"]` was its own
+  group. This is MongoDB's `$group` auto-`$unwind`, and it is what a
+  tag-frequency count means; a caller that wanted whole-array groups must
+  store the joined string. Missing/null fields still group under null, and an
+  empty array still contributes no group.
+- **Array-valued indexed fields are now indexed per element.** Correctness
+  fix (the exact-match path could miss, and the pure-Python insert crashed),
+  but it changes index contents, so both cache versions were bumped — an old
+  `.bson.cache` is rebuilt on first open (Rust 6→7, Python 3→4). No data file
+  format change.
+
+### Added — grouping
+
+`.group()` now takes four shapes instead of one field name:
+
+```python
+db.find({}).group("city").agg(count())                         # one key
+db.find({}).group("display", fallbacks=["name"]).agg(count())  # coalesce chain
+db.find({}).group(["date", "event"]).agg(count())              # compound
+db.find({}).totals(sum("cost"), count())                       # group(None)
+```
+
+- **Constant grouping** — `group(None)`, `group([])` or `.totals(*funcs)`:
+  `$group: {_id: null}`. One row, carrying only the aggregate outputs; no
+  fetch-everything-and-sum loop. `totals()` is literally
+  `group(None).agg(*funcs)`, so the two spellings cannot diverge.
+- **Coalesce keys** — a key resolves to the first present, non-null field of
+  its chain, the same rule `sort()` fallbacks use, and both share one
+  implementation. A wholly-missing chain groups under null.
+- **Compound keys** — rows carry each key's value **under its own field
+  name**, not a nested `_id` document (a nested document could not be sorted
+  on without dotted-path refs, which moofile does not have). Duplicate field
+  names and self-referential fallbacks are rejected.
+- Array-valued keys still unwind per element, each key resolved before
+  unwinding; several keys combine as a cartesian product, so
+  `group(["date","tags"])` yields one row per (date, tag) pair.
+
+### Added — writing and filtering
+
+- **`upsert=True`** on `update_one`/`update_many`: one round trip instead of
+  find-then-insert-or-update, and no race between the check and the write.
+  Seeds the new document from the filter's equality conditions; a filter that
+  does not match the seeded `_id` raises `DuplicateKey`, as MongoDB does.
+- **Multi-key sort with fallback chains** —
+  `sort([("modified_at", True, ["updated_at", "created_at"]), ("created_at", True)])`.
+  Each key resolves to the first present, non-null field of its chain, and
+  skip/limit stay a true store-side top-N instead of a caller-side sort of the
+  whole match set.
+- **Array-aware filters**: a bare `{"tags": "x"}` matches elements, and
+  `$in`/`$nin`/`$ne`/range operators are element-aware over array fields;
+  `$all` added.
+- **`$push` / `$addToSet` / `$pull`** update operands, making history appends
+  atomic instead of read-modify-write. A non-array field raises
+  `InvalidUpdateError`.
+
+### Fixed
+
+- **Sorting grouped rows applied only the first sort key, and ignored
+  fallbacks** — on the native backend only, so a two-key sort ordered
+  differently there than on the pure-Python backend. Both paths now go
+  through one comparator, so every key applies most-significant first with
+  its own chain.
+- `$inc` with two integers returned a `Double` in the Rust core (now `Int`,
+  matching Python and MongoDB).
+- The pure-Python exact-match path crashed on an array operand.
+- `$in` with a non-list operand did substring checks in Python; it now
+  declines, as the core does (both backends already rejected it at
+  validation).
+
+### C ABI and bindings
+
+`group` in the `moofile_find_ex` options blob accepts a field name, an array
+of keys, `{"field": …, "fallbacks": […]}` or `{"all": true}`; unknown keys
+inside a key object are rejected like the top-level ones. **No C symbol
+changed**, and the Node `FindOptions.group` type is now a union covering the
+same shapes.
+
+### Deliberately not here
+
+A MongoDB-style `$aggregate([...])` pipeline and an expression language. No
+consumer in the fleet needs one: `find()` is `$match`, `sort`/`skip`/`limit`
+are stages and `group().agg()` is `$group`, and every stage runs inside one
+core boundary crossing anyway (design choice #6), so a pipeline would be
+interpreted in Rust for no gain. Read-time derived keys are likewise
+unnecessary — the one consumer that needs week/month grouping writes the rows
+it reads, so it stores the derived key at write time.
+
+### Verified
+
+- Rust: 195 unit tests (was 187) + 13 + 3 + 2 + 1.
+- Python + cross-backend: **692 passed**, 7 skipped, both implementations
+  parametrized (the new `tests-cross/test_group_parity.py` contributes 48
+  cases: totals, coalesce, compound, cartesian arrays, post-group ordering,
+  and rejected specs).
+- C API 85 (was 80), C++ wrapper 47, plus the three-way Python/Rust/C
+  parity harness.
+
 ## v1.4.1 (2026-12-07)
 
 Dependency audit. All 225 locked crates were checked against the GitHub
