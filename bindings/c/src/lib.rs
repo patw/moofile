@@ -498,6 +498,59 @@ pub extern "C" fn moofile_find(
     }
 }
 
+/// One group key: a field name, or `{"field": ..., "fallbacks": [...]}` for a
+/// coalesce chain. Unknown keys inside a key object are rejected, like the
+/// top-level ones.
+fn parse_group_key(v: &serde_json::Value) -> Result<(String, Vec<String>), String> {
+    match v {
+        serde_json::Value::String(f) => Ok((f.clone(), Vec::new())),
+        serde_json::Value::Object(o) => {
+            for key in o.keys() {
+                if key != "field" && key != "fallbacks" {
+                    return Err(format!("unknown group key option '{key}'"));
+                }
+            }
+            let field = o
+                .get("field")
+                .and_then(|v| v.as_str())
+                .ok_or("group key object needs a 'field' string")?;
+            let fallbacks = match o.get("fallbacks") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(items)) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        out.push(
+                            item.as_str()
+                                .ok_or("group fallbacks must be strings")?
+                                .to_string(),
+                        );
+                    }
+                    out
+                }
+                _ => return Err("group fallbacks must be an array of strings".into()),
+            };
+            Ok((field.to_string(), fallbacks))
+        }
+        _ => Err("group key must be a string or an object {field, fallbacks}".into()),
+    }
+}
+
+/// Reject a spec that would silently overwrite its own row columns: a field
+/// repeated across keys, or a field that falls back to itself. The Python API
+/// rejects the same two shapes, so the surfaces agree.
+fn validate_group_keys(keys: &[(String, Vec<String>)]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for (field, fallbacks) in keys {
+        if fallbacks.contains(field) {
+            return Err(format!("group field '{field}' cannot fall back to itself"));
+        }
+        if !seen.insert(field.as_str()) {
+            return Err(format!("group field '{field}' appears twice in the spec"));
+        }
+    }
+    Ok(())
+}
+
 /// Parse the `options_json` blob accepted by `moofile_find_ex` and apply it to
 /// a `Query`.  Unknown keys are rejected rather than ignored: a typo in
 /// `"limit"` would otherwise silently return the whole collection.
@@ -554,8 +607,39 @@ fn apply_find_options(
     if let Some(group) = obj.get("group") {
         match group {
             serde_json::Value::String(f) => q = q.group(f.clone()),
+            // An array is a compound group; [] is the constant group.
+            serde_json::Value::Array(items) => {
+                let mut keys = Vec::with_capacity(items.len());
+                for item in items {
+                    keys.push(parse_group_key(item)?);
+                }
+                validate_group_keys(&keys)?;
+                q = q.group_multi(keys);
+            }
+            // {"all": true} — $group: {_id: null} — or one key with fallbacks.
+            serde_json::Value::Object(o) => {
+                if o.contains_key("all") {
+                    if o.len() != 1 {
+                        return Err("group: \"all\" takes no other keys".into());
+                    }
+                    if !o.get("all").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        return Err("group.all must be true".into());
+                    }
+                    q = q.group_all();
+                } else if o.contains_key("field") {
+                    let key = parse_group_key(group)?;
+                    validate_group_keys(std::slice::from_ref(&key))?;
+                    q = q.group_multi(vec![key]);
+                } else {
+                    return Err("group object needs \"all\" or \"field\"".into());
+                }
+            }
             serde_json::Value::Null => {}
-            _ => return Err("group must be a string".into()),
+            _ => {
+                return Err(
+                    "group must be a field name, an array of keys, or an object".into(),
+                )
+            }
         }
     }
 

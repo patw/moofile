@@ -133,3 +133,12 @@ def test_hand_built_aggfunc_still_works(sales):
     assert [(repr(r["region"]), r["reps"]) for r in rows] == [
         ("None", []), ("1", []), ("'east'", ["kim"]), ("'west'", ["lee"]), ("True", []),
     ]
+
+
+def test_hand_built_aggfunc_with_a_totals_group(sales):
+    """A custom AggFunc forces the native backend onto its Python fallback
+    path; the constant group must still be one row there."""
+    from moofile.aggregation import AggFunc
+
+    reps = AggFunc("reps", "rep", lambda docs: len([d for d in docs if "rep" in d]))
+    assert sales.find().group(None).agg(reps).to_list() == [{"reps": 2}]

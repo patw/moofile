@@ -417,6 +417,42 @@ pub struct SortKey {
     pub(crate) fallbacks: Vec<String>,
 }
 
+/// One group key: a field plus an optional chain of fallback fields.
+///
+/// The key value of a document is the first field in `[field, ..fallbacks]`
+/// that is present and not null — the same coalesce rule [`SortKey`] uses, so
+/// "group by model_display, falling back to model_name" is one key instead of
+/// a caller-side pass that loses the fallback. A chain that is entirely
+/// missing groups under `Bson::Null`, as a missing group field always did.
+#[derive(Debug, Clone)]
+pub struct GroupKey {
+    pub(crate) field: String,
+    pub(crate) fallbacks: Vec<String>,
+}
+
+/// How a query partitions documents before aggregation.
+#[derive(Debug, Clone)]
+pub enum GroupSpec {
+    /// `$group: {_id: null}` — every matching document is one group, and rows
+    /// carry only the aggregate outputs. Lifetime totals.
+    All,
+    /// One or more keys (never empty). Group identity is the tuple of resolved
+    /// values, and each row carries every key's value under its own field
+    /// name — deliberately not a nested `_id` document, which no sort stage
+    /// could order without dotted-path field refs.
+    Keys(Vec<GroupKey>),
+}
+
+impl GroupSpec {
+    /// The keys of this spec; empty for [`GroupSpec::All`].
+    pub(crate) fn keys(&self) -> &[GroupKey] {
+        match self {
+            GroupSpec::All => &[],
+            GroupSpec::Keys(keys) => keys,
+        }
+    }
+}
+
 /// Lazy query chain.
 #[derive(Debug, Clone)]
 pub struct Query {
@@ -425,7 +461,7 @@ pub struct Query {
     pub(crate) sort_keys: Vec<SortKey>,
     pub(crate) skip_n: usize,
     pub(crate) limit_n: Option<usize>,
-    pub(crate) group_field: Option<String>,
+    pub(crate) group_spec: Option<GroupSpec>,
     pub(crate) agg_funcs: Vec<AggFunc>,
 }
 
@@ -437,7 +473,7 @@ impl Query {
             sort_keys: Vec::new(),
             skip_n: 0,
             limit_n: None,
-            group_field: None,
+            group_spec: None,
             agg_funcs: Vec::new(),
         }
     }
@@ -476,8 +512,36 @@ impl Query {
         self
     }
 
+    /// Group by one field.
     pub fn group(mut self, field: impl Into<String>) -> Self {
-        self.group_field = Some(field.into());
+        self.group_spec = Some(GroupSpec::Keys(vec![GroupKey {
+            field: field.into(),
+            fallbacks: Vec::new(),
+        }]));
+        self
+    }
+
+    /// Group by one or more keys, each `(field, fallbacks)`. Keys are applied
+    /// as the group identity tuple, and each row carries every key's value
+    /// separately. An empty list groups every document together, the same as
+    /// [`group_all`](Self::group_all).
+    pub fn group_multi(mut self, keys: Vec<(String, Vec<String>)>) -> Self {
+        self.group_spec = Some(if keys.is_empty() {
+            GroupSpec::All
+        } else {
+            GroupSpec::Keys(
+                keys.into_iter()
+                    .map(|(field, fallbacks)| GroupKey { field, fallbacks })
+                    .collect(),
+            )
+        });
+        self
+    }
+
+    /// One group containing every matching document: `$group: {_id: null}`.
+    /// Rows carry only the aggregate outputs.
+    pub fn group_all(mut self) -> Self {
+        self.group_spec = Some(GroupSpec::All);
         self
     }
 
@@ -639,31 +703,43 @@ impl Query {
         // Unsorted and ungrouped, only the first `skip + limit` matches can
         // survive truncation, so the index needn't produce the rest.
         let wanted = match self.limit_n {
-            Some(n) if self.sort_keys.is_empty() && self.group_field.is_none() => self.skip_n.saturating_add(n),
+            Some(n) if self.sort_keys.is_empty() && self.group_spec.is_none() => self.skip_n.saturating_add(n),
             _ => usize::MAX,
         };
         let matched: Vec<Arc<bson::raw::RawDocumentBuf>> =
             inner.index_manager.get_matching_first(&self.filter, wanted);
 
-        if let Some(ref field) = self.group_field {
+        if let Some(ref spec) = self.group_spec {
             // Aggregation reads every input regardless of the eventual
-            // limit, but only the group field and the aggregated fields of
-            // each: decode just those.  Decoding whole documents (and then
-            // cloning each into its group) peaked at ~6 GB for a 1M-document
-            // group-by over 270-byte documents.
-            let mut wanted: Vec<&str> = vec![field.as_str()];
+            // limit, but only the group keys (and their fallback chains) and
+            // the aggregated fields of each: decode just those.  Decoding
+            // whole documents (and then cloning each into its group) peaked
+            // at ~6 GB for a 1M-document group-by over 270-byte documents.
+            let mut wanted: Vec<&str> = Vec::new();
+            for key in spec.keys() {
+                wanted.push(key.field.as_str());
+                wanted.extend(key.fallbacks.iter().map(String::as_str));
+            }
             wanted.extend(self.agg_funcs.iter().filter_map(AggFunc::field));
             let projected: Vec<Document> = matched.iter().map(|raw| project(raw, &wanted)).collect();
-            let mut docs = apply_group_agg(projected, field, &self.agg_funcs);
-            if let Some(first) = self.sort_keys.first() {
-                let key = &first.field;
-                let desc = first.desc;
-                docs.sort_by(|a, b| {
-                    let va = a.get(key);
-                    let vb = b.get(key);
-                    let ord = value_cmp(va.unwrap_or(&Bson::Null), vb.unwrap_or(&Bson::Null));
-                    if desc { ord.reverse() } else { ord }
-                });
+            let mut docs = apply_group_agg(projected, spec, &self.agg_funcs);
+            // Grouped rows are ordinary rows for ordering purposes: every sort
+            // key applies, most-significant first, each with its own fallback
+            // chain — the same comparator the ungrouped path uses.  (This
+            // branch used to apply only `sort_keys.first()` and no fallbacks,
+            // so a two-key sort ordered differently here than on plain
+            // documents.)
+            if !self.sort_keys.is_empty() {
+                let mut keyed: Vec<(Vec<Option<Bson>>, Document)> = docs
+                    .into_iter()
+                    .map(|d| {
+                        let vals = self.sort_keys.iter().map(|k| doc_sort_value(&d, k)).collect();
+                        (vals, d)
+                    })
+                    .collect();
+                let keys = &self.sort_keys;
+                keyed.sort_by(|(ka, _), (kb, _)| compare_by_keys(ka, kb, keys));
+                docs = keyed.into_iter().map(|(_, d)| d).collect();
             }
             if self.skip_n > 0 {
                 docs = docs.into_iter().skip(self.skip_n).collect();
@@ -706,14 +782,7 @@ impl Query {
                     (vals, d)
                 })
                 .collect();
-            keyed.sort_by(|(ka, _), (kb, _)| {
-                for (k, (a, b)) in self.sort_keys.iter().zip(ka.iter().zip(kb.iter())) {
-                    let ord = value_cmp(a.as_ref().unwrap_or(&Bson::Null), b.as_ref().unwrap_or(&Bson::Null));
-                    let ord = if k.desc { ord.reverse() } else { ord };
-                    if ord != std::cmp::Ordering::Equal { return ord; }
-                }
-                std::cmp::Ordering::Equal
-            });
+            keyed.sort_by(|(ka, _), (kb, _)| compare_by_keys(ka, kb, &self.sort_keys));
             docs = keyed.into_iter().map(|(_, d)| d).collect();
         }
 
@@ -735,7 +804,7 @@ impl Query {
     }
 
     pub fn count(self) -> Result<usize, MooFileError> {
-        if self.group_field.is_none() && self.sort_keys.is_empty() && self.skip_n == 0 {
+        if self.group_spec.is_none() && self.sort_keys.is_empty() && self.skip_n == 0 {
             refresh_inner(&self.inner)?;
             let inner = self.inner.read().expect("lock poisoned");
             return Ok(inner.index_manager.count_matching(&self.filter));
@@ -1298,74 +1367,163 @@ fn project(raw: &bson::raw::RawDocumentBuf, fields: &[&str]) -> Document {
     out
 }
 
-/// The sort value of one document for one [`SortKey`]: the first field of
-/// the key's fallback chain that is present and not null. `None` (whole
-/// chain missing) compares as `Bson::Null`, as a missing field always did.
-fn sort_value_for(d: &bson::raw::RawDocumentBuf, k: &SortKey) -> Option<Bson> {
+/// The first present, non-null value of a key's fallback chain.
+///
+/// `None` (whole chain missing) compares as `Bson::Null`, as a missing field
+/// always did; two lookups (raw bytes and decoded document) share this walk so
+/// sort and group cannot disagree about which field wins.
+fn chain_value(k: &SortKey, mut get: impl FnMut(&str) -> Option<Bson>) -> Option<Bson> {
     for f in std::iter::once(&k.field).chain(k.fallbacks.iter()) {
-        if let Ok(Some(v)) = d.get(f) {
-            if let Ok(b) = Bson::try_from(v) {
-                if !matches!(b, Bson::Null) {
-                    return Some(b);
-                }
+        if let Some(v) = get(f) {
+            if !matches!(v, Bson::Null) {
+                return Some(v);
             }
         }
     }
     None
 }
 
+/// The sort value of one stored document for one [`SortKey`].
+fn sort_value_for(d: &bson::raw::RawDocumentBuf, k: &SortKey) -> Option<Bson> {
+    chain_value(k, |f| {
+        d.get(f).ok().flatten().and_then(|v| Bson::try_from(v).ok())
+    })
+}
+
+/// The sort value of one decoded document for one [`SortKey`] — the group
+/// path, whose rows are `Document`s rather than raw bytes.
+fn doc_sort_value(d: &Document, k: &SortKey) -> Option<Bson> {
+    chain_value(k, |f| d.get(f).cloned())
+}
+
+/// Order two documents by their resolved sort values, most-significant key
+/// first. A missing chain resolves to `None`, which compares as `Bson::Null`.
+fn compare_by_keys(
+    a: &[Option<Bson>],
+    b: &[Option<Bson>],
+    keys: &[SortKey],
+) -> std::cmp::Ordering {
+    for (k, (va, vb)) in keys.iter().zip(a.iter().zip(b.iter())) {
+        let ord = value_cmp(
+            va.as_ref().unwrap_or(&Bson::Null),
+            vb.as_ref().unwrap_or(&Bson::Null),
+        );
+        let ord = if k.desc { ord.reverse() } else { ord };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Compute aggregates per group.
+///
+/// A group key whose resolved value is an array contributes one group per
+/// element (MongoDB's `$group` auto-`$unwind`). With several keys the elements
+/// combine as a cartesian product, so `group_multi([date, tags])` yields one
+/// row per `(date, tag)` pair. An empty array contributes no groups, as
+/// `$unwind` drops the document; keys are resolved before unwinding, so a
+/// coalesce chain whose chosen field holds an array unwinds that array.
+///
+/// Rows carry each key's value under its own field name in first-seen order —
+/// a compound group is deliberately not a nested `_id` document: callers pivot
+/// on the fields, and no sort could reach inside it without dotted-path refs.
+/// [`GroupSpec::All`] has no keys, so every document lands in one group keyed
+/// by the empty tuple.
 fn apply_group_agg(
     docs: Vec<Document>,
-    group_field: &str,
+    spec: &GroupSpec,
     agg_funcs: &[AggFunc],
 ) -> Vec<Document> {
-    // Group rows carry the *original* Bson value of the group field, not a
+    // Group rows carry the *original* Bson value of each group key, not a
     // stringified one — `Bson::to_string()` renders a string as `"eng"`
     // (quotes included) and an integer as text, which would make the Rust
     // backend's group output differ from the Python one for every type.
-    // The stringified form is used only as the lookup key.
+    // The stringified form is used only as the lookup key, one entry per key:
+    // a `Vec<String>` key needs no separator, so no value can forge a group
+    // boundary.
     //
     // First-seen order is preserved, matching the Python implementation's
     // dict ordering; callers wanting a defined order chain `.sort()`.
-    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut groups: Vec<(Bson, Vec<Document>)> = Vec::new();
+    let keys = spec.keys();
+    let mut index: std::collections::HashMap<Vec<String>, usize> = std::collections::HashMap::new();
+    let mut groups: Vec<(Vec<Bson>, Vec<Document>)> = Vec::new();
 
     // MongoDB's `$group` on an array field groups by each element (the
     // auto-$unwind behaviour), so `group("tags")` over a collection of
     // tagged documents is a tag frequency count instead of a Python loop
-    // over every whole document. An empty array contributes no groups (as
-    // `$unwind` drops the document); an element repeated within one
-    // document contributes to its group once per occurrence, matching the
-    // per-element counting a caller's own loop would do. Missing/null
-    // fields still group under `Bson::Null` as before.
+    // over every whole document. An element repeated within one document
+    // contributes to its group once per occurrence, matching the per-element
+    // counting a caller's own loop would do. Missing/null fields still group
+    // under `Bson::Null` as before.
     for doc in docs {
-        let value = doc.get(group_field).cloned().unwrap_or(Bson::Null);
-        let keys: Vec<Bson> = match &value {
-            Bson::Array(arr) => arr.clone(),
-            _ => vec![value.clone()],
-        };
-        for k in keys {
-            let key = k.to_string();
+        let per_key: Vec<Vec<Bson>> = keys
+            .iter()
+            .map(|k| {
+                let value = group_value_for(&doc, k);
+                match value {
+                    Bson::Array(elements) => elements,
+                    other => vec![other],
+                }
+            })
+            .collect();
+        for combo in cross_product(&per_key) {
+            let key: Vec<String> = combo.iter().map(Bson::to_string).collect();
             match index.get(&key) {
                 Some(&i) => groups[i].1.push(doc.clone()),
                 None => {
                     index.insert(key, groups.len());
-                    groups.push((k, vec![doc.clone()]));
+                    groups.push((combo, vec![doc.clone()]));
                 }
             }
         }
     }
 
     let mut result = Vec::new();
-    for (value, group_docs) in groups {
+    for (values, group_docs) in groups {
         let mut row = Document::new();
-        row.insert(group_field, value);
+        for (k, v) in keys.iter().zip(values) {
+            row.insert(k.field.clone(), v);
+        }
         for func in agg_funcs {
             row.insert(func.output_name(), func.compute(&group_docs));
         }
         result.push(row);
     }
     result
+}
+
+/// The group value of one document for one [`GroupKey`]: the first present,
+/// non-null field of the key's chain, else `Bson::Null`.
+fn group_value_for(d: &Document, k: &GroupKey) -> Bson {
+    for f in std::iter::once(&k.field).chain(k.fallbacks.iter()) {
+        if let Some(v) = d.get(f) {
+            if !matches!(v, Bson::Null) {
+                return v.clone();
+            }
+        }
+    }
+    Bson::Null
+}
+
+/// Every combination picking one element from each list, in first-seen order.
+/// A single empty input list yields nothing (the document drops out, as
+/// `$unwind` drops it); no input lists yields one empty combination, which is
+/// the constant group `$group: {_id: null}` produces.
+fn cross_product(lists: &[Vec<Bson>]) -> Vec<Vec<Bson>> {
+    let mut out: Vec<Vec<Bson>> = vec![Vec::new()];
+    for values in lists {
+        let mut next = Vec::with_capacity(out.len() * values.len());
+        for prefix in &out {
+            for v in values {
+                let mut combo = prefix.clone();
+                combo.push(v.clone());
+                next.push(combo);
+            }
+        }
+        out = next;
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1680,7 +1838,14 @@ mod validation_tests {
             doc! { "tags": [] },
             doc! { "other": 1 },
         ];
-        let rows = apply_group_agg(docs, "tags", &[AggFunc::Count]);
+        let rows = apply_group_agg(
+            docs,
+            &GroupSpec::Keys(vec![GroupKey {
+                field: "tags".into(),
+                fallbacks: Vec::new(),
+            }]),
+            &[AggFunc::Count],
+        );
         // a, b, and the Null group from the document missing the field;
         // the empty-array document contributes nothing.
         assert_eq!(rows.len(), 3);
@@ -1692,5 +1857,143 @@ mod validation_tests {
         assert_eq!(count_of("a"), Some(2));
         assert_eq!(count_of("b"), Some(1));
         assert!(rows.iter().any(|r| r.get("tags") == Some(&Bson::Null)));
+    }
+
+    /// Build a group spec from `(field, fallbacks)` pairs.
+    fn keys(spec: &[(&str, &[&str])]) -> Vec<GroupKey> {
+        spec.iter()
+            .map(|(f, fb)| GroupKey {
+                field: (*f).to_string(),
+                fallbacks: fb.iter().map(|s| (*s).to_string()).collect(),
+            })
+            .collect()
+    }
+
+    fn count_of(row: &Document) -> i32 {
+        row.get_i32("count").expect("count column")
+    }
+
+    #[test]
+    fn group_all_puts_every_document_in_one_group() {
+        let docs = vec![doc! { "a": 1 }, doc! { "a": 2, "b": 3 }];
+        let rows = apply_group_agg(docs, &GroupSpec::All, &[AggFunc::Count]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(count_of(&rows[0]), 2);
+        // No key column: the row carries aggregates only, as $group {_id: null}.
+        assert_eq!(rows[0].len(), 1);
+    }
+
+    #[test]
+    fn group_all_over_no_documents_is_no_row() {
+        let rows = apply_group_agg(Vec::new(), &GroupSpec::All, &[AggFunc::Count]);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn coalesce_key_takes_the_first_present_non_null_field() {
+        let docs = vec![
+            doc! { "display": "D", "name": "n0" },
+            doc! { "name": "N" },
+            doc! { "display": Bson::Null, "name": "N" },
+            doc! { "other": 1 },
+        ];
+        let rows = apply_group_agg(
+            docs,
+            &GroupSpec::Keys(keys(&[("display", &["name"])])),
+            &[AggFunc::Count],
+        );
+        // D, N (twice: missing display and null display), and Null.
+        assert_eq!(rows.len(), 3);
+        let by_value = |v: Option<Bson>| {
+            rows.iter()
+                .find(|r| r.get("display").cloned() == v)
+                .map(count_of)
+        };
+        assert_eq!(by_value(Some(Bson::String("D".into()))), Some(1));
+        assert_eq!(by_value(Some(Bson::String("N".into()))), Some(2));
+        assert_eq!(by_value(Some(Bson::Null)), Some(1));
+    }
+
+    #[test]
+    fn compound_group_carries_each_field_separately() {
+        let docs = vec![
+            doc! { "date": "d1", "event": "search", "v": 1 },
+            doc! { "date": "d1", "event": "search", "v": 2 },
+            doc! { "date": "d1", "event": "access", "v": 4 },
+        ];
+        let rows = apply_group_agg(
+            docs,
+            &GroupSpec::Keys(keys(&[("date", &[]), ("event", &[])])),
+            &[AggFunc::Sum("v".into()), AggFunc::Count],
+        );
+        assert_eq!(rows.len(), 2);
+        // Flat columns, never a nested `_id` document.
+        assert!(rows.iter().all(|r| !r.contains_key("_id")));
+        assert_eq!(rows[0].get_str("date").unwrap(), "d1");
+        assert_eq!(rows[0].get_str("event").unwrap(), "search");
+        assert_eq!(rows[0].get_i32("sum_v").unwrap(), 3);
+        assert_eq!(count_of(&rows[0]), 2);
+        assert_eq!(rows[1].get_str("event").unwrap(), "access");
+    }
+
+    #[test]
+    fn compound_with_an_array_key_is_a_cartesian_product() {
+        let docs = vec![doc! { "day": "d1", "tags": ["a", "b"] }, doc! { "day": "d2", "tags": [] }];
+        let rows = apply_group_agg(
+            docs,
+            &GroupSpec::Keys(keys(&[("day", &[]), ("tags", &[])])),
+            &[AggFunc::Count],
+        );
+        // Two elements of one array; the empty array contributes nothing.
+        assert_eq!(rows.len(), 2);
+        let pairs: Vec<(String, String)> = rows
+            .iter()
+            .map(|r| (r.get_str("day").unwrap().to_string(), r.get_str("tags").unwrap().to_string()))
+            .collect();
+        assert_eq!(pairs, vec![("d1".into(), "a".into()), ("d1".into(), "b".into())]);
+    }
+
+    #[test]
+    fn cross_product_shapes() {
+        // No keys at all is one empty combination (the constant group).
+        assert_eq!(cross_product(&[]), vec![Vec::<Bson>::new()]);
+        // One empty key list contributes no combinations.
+        assert!(cross_product(&[vec![], vec![Bson::Int32(1)]]).is_empty());
+        // Two lists multiply, first-seen order.
+        let combos = cross_product(&[vec![Bson::Int32(1), Bson::Int32(2)], vec![Bson::String("x".into())]]);
+        assert_eq!(combos.len(), 2);
+        assert_eq!(combos[0][0], Bson::Int32(1));
+        assert_eq!(combos[1][0], Bson::Int32(2));
+    }
+
+    #[test]
+    fn post_group_comparator_applies_every_key() {
+        use std::cmp::Ordering;
+        let keys = vec![
+            SortKey { field: "sum".into(), desc: true, fallbacks: vec![] },
+            SortKey { field: "name".into(), desc: false, fallbacks: vec![] },
+        ];
+        let a = vec![Some(Bson::Int32(6)), Some(Bson::String("a".into()))];
+        let b = vec![Some(Bson::Int32(6)), Some(Bson::String("b".into()))];
+        // Tied on the first key, so the tie-break decides.
+        assert_eq!(compare_by_keys(&a, &b, &keys), Ordering::Less);
+        let c = vec![Some(Bson::Int32(7)), Some(Bson::String("z".into()))];
+        assert_eq!(compare_by_keys(&a, &c, &keys), Ordering::Greater);
+    }
+
+    #[test]
+    fn post_group_comparator_honours_a_fallback_chain() {
+        use std::cmp::Ordering;
+        let keys = vec![SortKey {
+            field: "absent".into(),
+            desc: false,
+            fallbacks: vec!["event".into()],
+        }];
+        let doc_a = doc! { "event": "access" };
+        let doc_b = doc! { "event": "search" };
+        assert_eq!(doc_sort_value(&doc_a, &keys[0]), Some(Bson::String("access".into())));
+        let a = vec![doc_sort_value(&doc_a, &keys[0])];
+        let b = vec![doc_sort_value(&doc_b, &keys[0])];
+        assert_eq!(compare_by_keys(&a, &b, &keys), Ordering::Less);
     }
 }

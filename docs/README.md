@@ -278,7 +278,8 @@ results = (
 | `.sort(field, descending=False)` | Sort by field |
 | `.skip(n)` | Skip the first n results |
 | `.limit(n)` | Return at most n results |
-| `.group(field)` | Group results by field |
+| `.group(key, fallbacks=None)` | Group by a field, a coalesce chain (`fallbacks=`), or a list of fields; `None` groups everything together |
+| `.totals(*funcs)` | Aggregate over every match as one row — the same as `.group(None).agg(*funcs)` |
 | `.agg(*funcs)` | Apply aggregation functions to each group |
 
 **Terminal methods** (trigger execution):
@@ -414,6 +415,20 @@ results = (
     .to_list()
 )
 ```
+
+**Group keys.** `group()` takes one field, a field with a coalesce chain, or a list of fields:
+
+```python
+db.find({}).group("city").agg(count())                         # one key
+db.find({}).group("display", fallbacks=["name"]).agg(count())  # first present, non-null field
+db.find({}).group(["date", "event"]).agg(count())              # compound: one row per key tuple
+db.find({}).totals(sum("revenue"), count())                    # one row, no key column
+```
+
+`totals(*funcs)` is `group(None).agg(*funcs)` — `$group: {_id: null}` — for lifetime figures
+without fetching every document. A compound row carries each key under its own field name (not a
+nested `_id` document), so `sort()` works on it like any other row. A key holding an array groups
+by each element (MongoDB's auto-`$unwind`), and several keys combine as a cartesian product.
 
 **Aggregation functions:**
 

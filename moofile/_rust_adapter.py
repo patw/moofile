@@ -7,7 +7,14 @@ Used by moofile/__init__.py when the native extension is available.
 import bson as _bson
 from typing import Optional
 
-from .query import apply_group_agg, normalize_sort_keys, sort_key, _sort_value
+from .query import (
+    GROUP_ALL,
+    apply_group_agg,
+    normalize_group_spec,
+    normalize_sort_keys,
+    sort_key,
+    _sort_value,
+)
 
 _NativeCollection = None
 
@@ -393,7 +400,7 @@ class _NativeQuery:
         self._sort_keys = []
         self._skip_n = 0
         self._limit_n = None
-        self._group_field = None
+        self._group_spec = None
         self._agg_funcs = None
 
     def sort(self, field, descending=False):
@@ -408,9 +415,12 @@ class _NativeQuery:
         self._limit_n = n
         return self
 
-    def group(self, field):
-        self._group_field = field
+    def group(self, field=None, fallbacks=None):
+        self._group_spec = normalize_group_spec(field, fallbacks)
         return self
+
+    def totals(self, *funcs):
+        return self.group(None).agg(*funcs)
 
     def agg(self, *funcs):
         self._agg_funcs = list(funcs)
@@ -444,8 +454,16 @@ class _NativeQuery:
         # moofile.query.sort_key / group_key).  Negative skip/limit keep
         # Python's slice semantics on that path too.
         aggs = None
+        group_arg = None
         native = self._skip_n >= 0 and (self._limit_n is None or self._limit_n >= 0)
-        if self._group_field is not None:
+        if self._group_spec is not None:
+            # The bridge spells the three shapes as: None = not grouped,
+            # [] = one group over everything, [(field, fallbacks), ...] = keys.
+            group_arg = (
+                []
+                if self._group_spec is GROUP_ALL
+                else [(f, list(fb)) for f, fb in self._group_spec]
+            )
             funcs = self._agg_funcs or []
             native = native and all(getattr(f, "kind", None) for f in funcs)
             aggs = [(f.kind, f.field) for f in funcs] if native else None
@@ -453,7 +471,7 @@ class _NativeQuery:
             if native:
                 raw_docs = self._native.find_raw(
                     self._filter, self._skip_n, self._limit_n,
-                    self._sort_keys or None, self._group_field, aggs,
+                    self._sort_keys or None, group_arg, aggs,
                 )
                 return [_decode_native_document(raw) for raw in raw_docs]
             raw_docs = self._native.find_raw(self._filter)
@@ -461,8 +479,8 @@ class _NativeQuery:
             _map_errors(e)
         results = [_decode_native_document(raw) for raw in raw_docs]
 
-        if self._group_field is not None:
-            results = apply_group_agg(results, self._group_field, self._agg_funcs)
+        if self._group_spec is not None:
+            results = apply_group_agg(results, self._group_spec, self._agg_funcs)
 
         for field, desc, fallbacks in reversed(self._sort_keys):
             results.sort(
@@ -491,7 +509,7 @@ class _NativeQuery:
 
     def count(self) -> int:
         if (
-            self._group_field is None
+            self._group_spec is None
             and not self._sort_keys
             and self._skip_n == 0
             and self._limit_n is None

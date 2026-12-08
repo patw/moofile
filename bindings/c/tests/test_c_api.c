@@ -545,6 +545,135 @@ static void test_find_ex_group_sum_and_mean(void) {
     moofile_close(db, &err);
 }
 
+static void test_find_ex_group_totals(void) {
+    /* {"all": true} is $group over everything: one row, no key column. */
+    TEST("find_ex group {\"all\": true} is one totals row");
+    char* err = NULL;
+    MooFileCollection* db = open_sortable("fx_totals.bson", &err);
+    ASSERT(db != NULL);
+
+    char* docs[8];
+    int n = drain_cursor(
+        moofile_find_ex(db, "{}",
+            "{\"group\":{\"all\":true},"
+            " \"agg\":[{\"func\":\"count\"},{\"func\":\"sum\",\"field\":\"pay\"}]}",
+            &err),
+        docs, 8);
+    ASSERT(err == NULL);
+    ASSERT(n == 1);
+    ASSERT(strstr(docs[0], "\"count\":4") != NULL);
+    ASSERT(strstr(docs[0], "\"sum_pay\":1000") != NULL);
+    ASSERT(!json_has_key(docs[0], "dept")); /* no key column */
+    free_docs(docs, n);
+
+    /* An empty array is the same shape. */
+    n = drain_cursor(
+        moofile_find_ex(db, "{}",
+            "{\"group\":[],\"agg\":[{\"func\":\"count\"}]}", &err),
+        docs, 8);
+    ASSERT(err == NULL);
+    ASSERT(n == 1);
+    ASSERT(strstr(docs[0], "\"count\":4") != NULL);
+    free_docs(docs, n);
+
+    moofile_close(db, &err);
+}
+
+static void test_find_ex_group_compound(void) {
+    TEST("find_ex group on an array is a compound key");
+    char* err = NULL;
+    MooFileCollection* db = open_sortable("fx_compound.bson", &err);
+    ASSERT(db != NULL);
+
+    char* docs[8];
+    int n = drain_cursor(
+        moofile_find_ex(db, "{}",
+            "{\"group\":[\"dept\",\"age\"],"
+            " \"agg\":[{\"func\":\"count\"}],"
+            " \"sort\":{\"field\":\"dept\",\"desc\":false}}",
+            &err),
+        docs, 8);
+    ASSERT(err == NULL);
+    ASSERT(n == 4); /* one row per (dept, age) pair */
+    ASSERT(json_has_key(docs[0], "dept"));
+    ASSERT(json_has_key(docs[0], "age"));
+    ASSERT(strstr(docs[0], "\"count\":1") != NULL);
+    free_docs(docs, n);
+
+    moofile_close(db, &err);
+}
+
+static void test_find_ex_group_coalesce(void) {
+    /* An object key with fallbacks: the chain resolves per document. */
+    TEST("find_ex group object key with fallbacks");
+    char* err = NULL;
+    MooFileCollection* db = open_sortable("fx_coalesce.bson", &err);
+    ASSERT(db != NULL);
+    moofile_insert_many(db,
+        "[{\"_id\":\"e\",\"label\":\"L\"},{\"_id\":\"f\",\"dept\":\"ops\"}]",
+        &err);
+    ASSERT(err == NULL);
+
+    char* docs[8];
+    int n = drain_cursor(
+        moofile_find_ex(db, "{\"_id\":{\"$in\":[\"e\",\"f\"]}}",
+            "{\"group\":{\"field\":\"label\",\"fallbacks\":[\"dept\"]},"
+            " \"agg\":[{\"func\":\"count\"}],\"sort\":\"label\"}",
+            &err),
+        docs, 8);
+    ASSERT(err == NULL);
+    ASSERT(n == 2);
+    /* Rows carry the resolved value under the primary field name. */
+    ASSERT(strstr(docs[0], "\"label\":\"L\"") != NULL);
+    ASSERT(strstr(docs[1], "\"label\":\"ops\"") != NULL);
+    free_docs(docs, n);
+
+    moofile_close(db, &err);
+}
+
+static void test_find_ex_group_rejects_bad_specs(void) {
+    char* err = NULL;
+    MooFileCollection* db = open_sortable("fx_badgroup.bson", &err);
+    ASSERT(db != NULL);
+
+    TEST("find_ex rejects a duplicate group field");
+    MooFileCursor* cur = moofile_find_ex(db, "{}",
+        "{\"group\":[\"dept\",\"dept\"]}", &err);
+    ASSERT(cur == NULL);
+    ASSERT(err != NULL);
+    ASSERT(strstr(err, "appears twice") != NULL);
+    moofile_free_string(err);
+    err = NULL;
+
+    TEST("find_ex rejects a self-referential fallback");
+    cur = moofile_find_ex(db, "{}",
+        "{\"group\":{\"field\":\"dept\",\"fallbacks\":[\"dept\"]}}", &err);
+    ASSERT(cur == NULL);
+    ASSERT(err != NULL);
+    ASSERT(strstr(err, "cannot fall back to itself") != NULL);
+    moofile_free_string(err);
+    err = NULL;
+
+    TEST("find_ex rejects an unknown key inside a group object");
+    cur = moofile_find_ex(db, "{}",
+        "{\"group\":{\"field\":\"dept\",\"fallback\":[\"x\"]}}", &err);
+    ASSERT(cur == NULL);
+    ASSERT(err != NULL);
+    ASSERT(strstr(err, "unknown group key option") != NULL);
+    moofile_free_string(err);
+    err = NULL;
+
+    TEST("find_ex rejects a numeric group spec");
+    cur = moofile_find_ex(db, "{}", "{\"group\":5}", &err);
+    ASSERT(cur == NULL);
+    ASSERT(err != NULL);
+    ASSERT(strstr(err, "group must be") != NULL);
+    moofile_free_string(err);
+    err = NULL;
+
+    moofile_close(db, &err);
+}
+
 static void test_find_ex_rejects_unknown_option(void) {
     /* A typo must not silently degrade to "return everything". */
     TEST("find_ex rejects an unknown option key");
@@ -1624,6 +1753,10 @@ int main(void) {
     test_find_ex_limit_with_filter();
     test_find_ex_group_count();
     test_find_ex_group_sum_and_mean();
+    test_find_ex_group_totals();
+    test_find_ex_group_compound();
+    test_find_ex_group_coalesce();
+    test_find_ex_group_rejects_bad_specs();
     test_find_ex_rejects_unknown_option();
     test_find_ex_rejects_unknown_agg();
     test_find_ex_agg_requires_field();

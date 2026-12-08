@@ -302,7 +302,11 @@ impl NativeCollection {
     /// semantics from every other binding.
     ///
     /// `aggs` is a list of `(func, field)` pairs, `field` being `None` for
-    /// `count` — the same names `moofile_find_query` accepts.
+    /// `count` — the same names `moofile_find_query` accepts.  `group` is a
+    /// list of `(field, fallbacks)` keys; an empty list is the constant group
+    /// (`$group: {_id: null}`), and `None` means no grouping at all — the two
+    /// cannot be spelled the same way, because `None` already means "this
+    /// query is not grouped" to every count/fast path.
     #[pyo3(signature = (filter, skip=0, limit=None, sort=None, group=None, aggs=None))]
     #[allow(clippy::too_many_arguments)]
     fn find_raw(
@@ -312,7 +316,7 @@ impl NativeCollection {
         skip: usize,
         limit: Option<usize>,
         sort: Option<Vec<(String, bool, Vec<String>)>>,
-        group: Option<String>,
+        group: Option<Vec<(String, Vec<String>)>>,
         aggs: Option<Vec<(String, Option<String>)>>,
     ) -> PyResult<PyObject> {
         let f = match filter {
@@ -333,7 +337,7 @@ impl NativeCollection {
         if let Some(keys) = sort {
             query = query.sort_multi(keys);
         }
-        if let Some(field) = group {
+        if let Some(keys) = group {
             let funcs = aggs
                 .unwrap_or_default()
                 .into_iter()
@@ -362,7 +366,12 @@ impl NativeCollection {
                     })
                 })
                 .collect::<PyResult<Vec<_>>>()?;
-            query = query.group(field).agg(funcs);
+            query = if keys.is_empty() {
+                query.group_all()
+            } else {
+                query.group_multi(keys)
+            }
+            .agg(funcs);
         }
         let results = query
             .to_list()

@@ -328,7 +328,9 @@ class SearchCursor {
  * Build the options blob for moofile_find_ex from a plain object.
  *
  * Accepts `{ sort, desc, skip, limit, group, agg }`, where `agg` is an array
- * of `{ func, field }` (or the shorthand string `'count'`).
+ * of `{ func, field }` (or the shorthand string `'count'`), and `group` is a
+ * field name, `{ field, fallbacks }`, an array of those (compound), or
+ * `{ all: true }`. Passed to the core as-is.
  */
 const FIND_OPTION_KEYS = new Set(['sort', 'desc', 'skip', 'limit', 'group', 'agg']);
 

@@ -96,7 +96,7 @@ Compact when `dead_ratio > ~0.30`. Never automatic.
 
 ### Query chain
 
-Builders: `.sort(field, descending=False)` `.skip(n)` `.limit(n)` `.group(field)` `.agg(*funcs)`
+Builders: `.sort(field, descending=False)` `.skip(n)` `.limit(n)` `.group(key, fallbacks=None)` `.totals(*funcs)` `.agg(*funcs)`
 Terminals: `.to_list() -> list[dict]` · `.first() -> dict|None` · `.count() -> int` · `.to_df()` (pandas)
 
 Stage order is fixed regardless of chaining order: **filter → group/agg → sort → skip → limit**.
@@ -104,7 +104,18 @@ Stage order is fixed regardless of chaining order: **filter → group/agg → so
 ```python
 db.find({"status": "active"}).sort("age", descending=True).skip(20).limit(10).to_list()
 db.find({}).group("city").agg(count(), mean("age"), sum("rev")).sort("count", descending=True).to_list()
+
+# Four group shapes:
+db.find({}).group("city").agg(count())                          # one key
+db.find({}).group("display", fallbacks=["name"]).agg(count())   # coalesce: first present, non-null
+db.find({}).group(["date", "event"]).agg(count())               # compound: one row per key tuple
+db.find({}).totals(sum("cost"), count())                        # group(None): one row, no key column
 ```
+
+Grouped rows carry **each key's value under its own field name** (a compound group is not a
+nested `_id` document, so rows still sort and pivot normally). A key holding an array groups by
+each element — MongoDB's auto-`$unwind` — and several keys combine as a cartesian product: a
+document with `tags: ["a","b"]` grouped by `["date", "tags"]` contributes two rows.
 
 Every stage runs in the Rust core, whichever binding calls it (the Python adapter used to slice,
 sort and group in Python, after decoding every match). The pure-Python backend reproduces the

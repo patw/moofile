@@ -109,6 +109,100 @@ def group_key(value):
     return value
 
 
+class _GroupAll:
+    """Sentinel for "every document in one group" — ``$group: {_id: null}``.
+
+    A sentinel rather than ``None``: ``None`` is already the *not grouped*
+    sentinel in the builder and on every fast path (``count()`` and the
+    adapter's native/non-native split), so reusing it would make a totals
+    query return every document instead of one aggregated row.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "GROUP_ALL"
+
+
+GROUP_ALL = _GroupAll()
+
+
+def normalize_group_spec(field, fallbacks=None):
+    """Normalise a ``group()`` spec into keys, or ``GROUP_ALL``.
+
+    Accepted shapes, mirroring ``normalize_sort_keys``:
+
+    * ``None`` — every document in one group (lifetime totals).
+    * ``"date"`` — one key.
+    * ``"model_display", fallbacks=["model_name"]`` — one coalesce key: the
+      value is the first field of the chain that is present and not null, the
+      same rule ``sort()`` uses.
+    * ``["date", "event"]`` — a compound group; rows carry each field
+      separately.
+    * ``[("date",), ("model_display", ["model_name"])]`` — mixed compound.
+
+    Field names must be unique across the spec (a repeated name would
+    overwrite its own row column), and a field cannot be its own fallback.
+    """
+    if field is None and fallbacks is None:
+        return GROUP_ALL
+
+    if fallbacks is not None:
+        if not isinstance(field, str):
+            raise TypeError("group fallbacks are only valid with a single field name")
+        keys = ((field, _fallback_tuple(fallbacks)),)
+    elif isinstance(field, str):
+        keys = ((field, ()),)
+    elif isinstance(field, (tuple, list)):
+        if not field:
+            return GROUP_ALL
+        if _looks_like_one_key(field):
+            keys = (_one_group_key(field),)
+        else:
+            keys = tuple(_one_group_key(k) for k in field)
+    else:
+        raise TypeError(f"invalid group spec: {field!r}")
+
+    seen = set()
+    for name, chain in keys:
+        if name in chain:
+            raise ValueError(f"group field {name!r} cannot fall back to itself")
+        if name in seen:
+            raise ValueError(f"group field {name!r} appears twice in the spec")
+        seen.add(name)
+    return keys
+
+
+def _fallback_tuple(fallbacks):
+    if isinstance(fallbacks, str):
+        raise TypeError("group fallbacks must be a list of field names, not a string")
+    out = tuple(fallbacks)
+    for f in out:
+        if not isinstance(f, str):
+            raise TypeError(f"invalid group fallback: {f!r}")
+    return out
+
+
+def _looks_like_one_key(spec):
+    """Is *spec* one ``(field, fallbacks)`` key rather than a list of keys?"""
+    return (len(spec) == 1 and isinstance(spec[0], str)) or (
+        len(spec) == 2
+        and isinstance(spec[0], str)
+        and isinstance(spec[1], (list, tuple))
+    )
+
+
+def _one_group_key(item):
+    if isinstance(item, str):
+        return (item, ())
+    if isinstance(item, (tuple, list)):
+        if len(item) == 1 and isinstance(item[0], str):
+            return (item[0], ())
+        if len(item) == 2 and isinstance(item[0], str):
+            return (item[0], _fallback_tuple(item[1]))
+    raise TypeError(f"invalid group key: {item!r}")
+
+
 def validate_filter(filter_dict: dict) -> None:
     """Raise InvalidFilterError if *filter_dict* is structurally malformed.
 
@@ -315,7 +409,7 @@ class Query:
         self._sort_keys: list = []
         self._skip_n: int = 0
         self._limit_n: int | None = None
-        self._group_field: str | None = None
+        self._group_spec = None
         self._agg_funcs: list | None = None
 
     # --- Builder methods (each returns a new Query) ---
@@ -349,11 +443,35 @@ class Query:
         q._limit_n = n
         return q
 
-    def group(self, field: str) -> "Query":
-        """Group results by field before aggregation."""
+    def group(self, field=None, fallbacks=None) -> "Query":
+        """Group results by a field, a key chain, or several keys.
+
+        *field* may be a field name, ``None`` (one group over every matching
+        document — ``$group: {_id: null}``, i.e. lifetime totals), or a list of
+        field names for a compound group. A single key may carry *fallbacks*,
+        tried in order when the field is missing or null — the same coalesce
+        rule ``sort()`` uses::
+
+            q.group("model_display", fallbacks=["model_name"])
+            q.group(["date", "event"])
+            q.group(None)                     # totals() is the same thing
+
+        Rows carry each key's value under its own field name, never a nested
+        ``_id`` document, so they sort and pivot like any other row. A key
+        holding an array groups by each element (MongoDB's auto-``$unwind``);
+        with several keys the elements combine as a cartesian product.
+        """
         q = self._clone()
-        q._group_field = field
+        q._group_spec = normalize_group_spec(field, fallbacks)
         return q
+
+    def totals(self, *funcs) -> "Query":
+        """Aggregate over every matching document as a single row.
+
+        Exactly ``group(None).agg(*funcs)`` — the row carries only the
+        aggregate outputs (``$group: {_id: null}``).
+        """
+        return self.group(None).agg(*funcs)
 
     def agg(self, *funcs) -> "Query":
         """Apply aggregation functions to each group."""
@@ -432,7 +550,7 @@ class Query:
         """Return the number of matching documents."""
         # Fast path: skip execution pipeline when no transformations
         if (
-            self._group_field is None
+            self._group_spec is None
             and not self._sort_keys
             and self._skip_n == 0
             and self._limit_n is None
@@ -457,7 +575,7 @@ class Query:
         q._sort_keys = list(self._sort_keys)
         q._skip_n = self._skip_n
         q._limit_n = self._limit_n
-        q._group_field = self._group_field
+        q._group_spec = self._group_spec
         q._agg_funcs = self._agg_funcs
         return q
 
@@ -467,7 +585,7 @@ class Query:
         docs = self._collection._get_docs(self._filter)
 
         # 2. Group + aggregate
-        if self._group_field is not None:
+        if self._group_spec is not None:
             docs = self._apply_group_agg(docs)
 
         # 3. Sort — one stable pass per key, least-significant first, so
@@ -492,7 +610,7 @@ class Query:
         return [copy_doc(d) for d in docs]
 
     def _apply_group_agg(self, docs: list) -> list:
-        return apply_group_agg(docs, self._group_field, self._agg_funcs)
+        return apply_group_agg(docs, self._group_spec, self._agg_funcs)
 
 
 def normalize_sort_keys(field, descending: bool = False) -> list:
@@ -530,44 +648,69 @@ def normalize_sort_keys(field, descending: bool = False) -> list:
     raise TypeError(f"invalid sort spec: {field!r}")
 
 
-def _sort_value(doc: dict, field: str, fallbacks) :
-    """The sort value of one document for one key: the first field of the
-    key's fallback chain that is present and not None.  None (whole chain
-    missing) sorts as null, as a missing field always did."""
+def _sort_value(doc: dict, field: str, fallbacks=None):
+    """The coalesce value of one document: the first field of the chain that
+    is present and not None.  ``None`` (whole chain missing) sorts as null and
+    groups under ``None``, as a missing field always did.  Sort keys and group
+    keys share this walk, so the two cannot disagree about which field wins."""
     for f in (field, *(fallbacks or ())):
         if f in doc and doc[f] is not None:
             return doc[f]
     return None
 
 
-def apply_group_agg(docs: list, group_field: str, agg_funcs) -> list:
-    """Group *docs* on *group_field* and compute *agg_funcs* per group.
+def _cross_product(lists: list) -> list:
+    """Every combination picking one element from each list, in first-seen
+    order.  A single empty input list yields nothing (the document drops out,
+    as ``$unwind`` drops it); no input lists yields one empty combination —
+    the constant group ``$group: {_id: null}`` produces."""
+    out = [()]
+    for values in lists:
+        out = [prefix + (v,) for prefix in out for v in values]
+    return out
 
-    Groups come out in first-seen order, each row carrying the first-seen
-    value of the group field.  A field holding an array groups by each
-    element — MongoDB's auto-$unwind behaviour, so a tag-frequency count is
-    ``group("tags")`` instead of a loop over every whole document.  An empty
-    array contributes no groups (as $unwind drops the document); an element
-    repeated within one document contributes once per occurrence, matching
-    what a caller's own loop would count.
+
+def apply_group_agg(docs: list, group_spec, agg_funcs) -> list:
+    """Group *docs* on *group_spec* and compute *agg_funcs* per group.
+
+    *group_spec* is the output of :func:`normalize_group_spec`: ``GROUP_ALL``
+    (one group, no key columns) or a tuple of ``(field, fallbacks)`` keys.
+    Groups come out in first-seen order, each row carrying every key's value
+    under its own field name.
+
+    A key holding an array groups by each element — MongoDB's auto-$unwind
+    behaviour, so a tag-frequency count is ``group("tags")`` instead of a loop
+    over every whole document.  An empty array contributes no groups (as
+    $unwind drops the document); an element repeated within one document
+    contributes once per occurrence, matching what a caller's own loop would
+    count.  With several keys the element choices combine as a cartesian
+    product, so ``group(["date", "tags"])`` yields one row per (date, tag).
+    A key with fallbacks resolves the chain before unwinding, and a chain that
+    is entirely missing groups under ``None``.
     """
+    keys = () if group_spec is GROUP_ALL else group_spec
     groups: dict = {}
     for doc in docs:
-        value = doc.get(group_field)
-        if isinstance(value, (list, tuple)):
-            entries = [(group_key(v), v) for v in value]
-        else:
-            entries = [(group_key(value), value)]
-        for key, elem in entries:
+        per_key = []
+        for field, fallbacks in keys:
+            value = _sort_value(doc, field, fallbacks)
+            if isinstance(value, (list, tuple)):
+                per_key.append(list(value))
+            else:
+                per_key.append([value])
+        for combo in _cross_product(per_key):
+            key = tuple(group_key(v) for v in combo)
             entry = groups.get(key)
             if entry is None:
-                groups[key] = (elem, [doc])
+                groups[key] = (combo, [doc])
             else:
                 entry[1].append(doc)
 
     result = []
-    for value, group_docs in groups.values():
-        row = {group_field: value}
+    for values, group_docs in groups.values():
+        row = {}
+        for (field, _), value in zip(keys, values):
+            row[field] = value
         for func in agg_funcs or ():
             row[func.output_name] = func.compute(group_docs)
         result.append(row)

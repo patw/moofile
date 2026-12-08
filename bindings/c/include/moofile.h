@@ -165,6 +165,15 @@ MooFileCursor* moofile_find(MooFileCollection* handle, const char* filter_json, 
  *   option key or function name is an error rather than being ignored, so a
  *   typo cannot silently return the whole collection.
  *
+ *   "group" takes four shapes:
+ *     "department"                                     one key
+ *     {"field": "display", "fallbacks": ["name"]}      one key, coalesce chain
+ *     ["date", "event"]                                compound, one row per pair
+ *     {"all": true}                                    one group over every match
+ *   Rows carry each key's value under its own field name (a compound group is
+ *   not a nested object), and a key holding an array groups by each element
+ *   (MongoDB's auto-$unwind), combining as a cartesian product across keys.
+ *
  *   Stages apply in this order: filter → group/agg → sort → skip → limit.
  * @param err_out     Optional error output.
  * @return A cursor, or NULL on error.  Must be freed with moofile_cursor_free().

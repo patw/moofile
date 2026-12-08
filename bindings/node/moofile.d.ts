@@ -43,6 +43,18 @@ export interface FilterOperators {
     $elemMatch?: Filter;
 }
 
+/** One group key: a field name, or a field with a fallback chain. */
+export type GroupKey = string | { field: string; fallbacks?: string[] };
+
+/**
+ * Grouping spec.
+ *
+ * - a key (field, or field + coalesce fallbacks)
+ * - an array of keys: a compound group, one row per key tuple (`[]` = totals)
+ * - `{ all: true }`: one group over every matching document
+ */
+export type GroupSpec = GroupKey | GroupKey[] | { all: true };
+
 /** Aggregation over a group. Every function except `count` needs a field. */
 export interface Agg {
     func: 'count' | 'sum' | 'mean' | 'avg' | 'min' | 'max' | 'collect' | 'first' | 'last';
@@ -64,8 +76,12 @@ export interface FindOptions {
     skip?: number;
     /** Return at most N results. */
     limit?: number;
-    /** Group by this field. */
-    group?: string;
+    /**
+     * Grouping spec. Rows carry each key's value under its own field name;
+     * a key holding an array groups by each element, and several keys combine
+     * as a cartesian product.
+     */
+    group?: GroupSpec;
     /** Aggregations per group. A bare string is shorthand for `{ func }`. */
     agg?: (Agg | string)[];
 }

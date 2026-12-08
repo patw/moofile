@@ -16,6 +16,17 @@ native backend now runs directly): ``sum``/``mean`` take numbers only and skip
 anything else (including bools); integers sum to an integer; ``min``/``max``
 use the same total order as ``sort()``; ``first``/``last`` read the first/last
 document in the group, giving ``None`` if it lacks the field.
+
+What is grouped is a `Query.group()` key spec — one field, a coalesce chain,
+several fields, or nothing at all::
+
+    db.find({}).group("city").agg(count())          # one key
+    db.find({}).group("display", fallbacks=["name"]).agg(count())
+    db.find({}).group(["date", "event"]).agg(count())   # one row per pair
+    db.find({}).totals(sum("cost"))                 # one row, no key column
+
+A key holding an array contributes one group per element (auto-``$unwind``),
+and several keys combine as a cartesian product.
 """
 
 import builtins as _builtins
